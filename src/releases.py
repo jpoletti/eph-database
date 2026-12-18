@@ -1,0 +1,174 @@
+"""Publish merged EPH datasets to a GitHub Release."""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+import requests
+
+from src.models import QualityReport, Quarter
+
+logger = logging.getLogger(__name__)
+
+GITHUB_API_URL = "https://api.github.com"
+
+
+def build_release_notes(
+    new_quarters: list[Quarter],
+    reports: list[QualityReport] | None = None,
+) -> str:
+    """Format human-readable GitHub Release notes for an update."""
+    latest = new_quarters[-1].code
+    added = ", ".join(q.code for q in new_quarters)
+    lines = [
+        f"EPH data updated through **{latest}**.",
+        "",
+        f"Newly added quarter(s): {added}.",
+    ]
+    if reports:
+        lines.append("")
+        lines.append("### Data Quality Summary")
+        for report in reports:
+            lines.append("```text")
+            lines.append(report.summary())
+            lines.append("```")
+    return "\n".join(lines)
+
+
+def _resolve_token(token: str | None) -> str:
+    resolved = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not resolved:
+        raise RuntimeError(
+            "GitHub authentication token is required. Pass `token=...` or set "
+            "the GITHUB_TOKEN (or GH_TOKEN) environment variable."
+        )
+    return resolved
+
+
+def _strip_upload_template(upload_url: str) -> str:
+    """Convert GitHub's RFC 6570 upload_url template into a plain URL."""
+    return upload_url.split("{", 1)[0]
+
+
+def publish_release(
+    *,
+    repo: str,
+    tag: str,
+    asset_paths: list[str | Path],
+    title: str | None = None,
+    notes: str = "",
+    token: str | None = None,
+    draft: bool = False,
+    make_latest: bool = True,
+    dry_run: bool = False,
+    session: requests.Session | None = None,
+    timeout: int = 120,
+) -> dict:
+    """Create a GitHub Release and upload the given ZIP assets.
+
+    Args:
+        repo: Repository in ``'owner/repo'`` format.
+        tag: Release tag name (e.g. ``'25-4T'``).
+        asset_paths: Local file paths to upload as release assets.
+        title: Release title; defaults to ``f'EPH Data {tag}'``.
+        notes: Release description body (Markdown).
+        token: GitHub PAT / Actions token. Falls back to ``GITHUB_TOKEN`` or
+            ``GH_TOKEN`` environment variables.
+        draft: If True, create the release as a draft (handy for manual testing).
+        make_latest: Mark the created release as the repository's latest.
+        dry_run: Validate local assets and log the planned release without
+            making any GitHub API requests.
+        session: Optional ``requests.Session`` for connection reuse or testing.
+        timeout: HTTP timeout in seconds.
+
+    Returns:
+        Dictionary with release metadata and uploaded asset names.
+    """
+    paths = [Path(p) for p in asset_paths]
+    missing = [str(p) for p in paths if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Release asset(s) not found: {missing}")
+
+    release_title = title or f"EPH Data {tag}"
+    payload = {
+        "tag_name": tag,
+        "name": release_title,
+        "body": notes,
+        "draft": draft,
+        "make_latest": "true" if (make_latest and not draft) else "false",
+    }
+
+    if dry_run:
+        logger.info(
+            "[DRY RUN] Would create GitHub release '%s' (tag=%s, draft=%s) on %s "
+            "with assets: %s",
+            release_title,
+            tag,
+            draft,
+            repo,
+            [p.name for p in paths],
+        )
+        return {
+            "dry_run": True,
+            "repo": repo,
+            "payload": payload,
+            "assets": [p.name for p in paths],
+        }
+
+    auth_token = _resolve_token(token)
+    client = session or requests
+    api_headers = {
+        "Authorization": f"Bearer {auth_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    create_url = f"{GITHUB_API_URL}/repos/{repo}/releases"
+    logger.info("Creating GitHub release '%s' (tag=%s) on %s", release_title, tag, repo)
+    response = client.post(
+        create_url,
+        json=payload,
+        headers=api_headers,
+        timeout=timeout,
+    )
+    if response.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Failed to create GitHub release '{tag}': "
+            f"HTTP {response.status_code} - {response.text}"
+        )
+
+    release_data = response.json()
+    upload_base = _strip_upload_template(release_data["upload_url"])
+    uploaded_assets: list[str] = []
+
+    for asset_path in paths:
+        logger.info("Uploading release asset %s", asset_path.name)
+        upload_headers = {
+            **api_headers,
+            "Content-Type": "application/zip",
+        }
+        with asset_path.open("rb") as fh:
+            upload_resp = client.post(
+                upload_base,
+                params={"name": asset_path.name},
+                headers=upload_headers,
+                data=fh,
+                timeout=timeout,
+            )
+        if upload_resp.status_code not in (200, 201):
+            raise RuntimeError(
+                f"Failed to upload asset '{asset_path.name}': "
+                f"HTTP {upload_resp.status_code} - {upload_resp.text}"
+            )
+        uploaded_assets.append(asset_path.name)
+
+    return {
+        "dry_run": False,
+        "id": release_data.get("id"),
+        "html_url": release_data.get("html_url"),
+        "tag_name": release_data.get("tag_name", tag),
+        "draft": release_data.get("draft", draft),
+        "assets": uploaded_assets,
+    }
