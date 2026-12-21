@@ -219,6 +219,8 @@ class TestAlignAndConcat(unittest.TestCase):
     def test_individual_schema_has_expected_key_types(self):
         self.assertEqual(INDIVIDUAL_SCHEMA["CH05"], pl.String)
         self.assertEqual(INDIVIDUAL_SCHEMA["CH15_COD"], pl.String)
+        self.assertEqual(INDIVIDUAL_SCHEMA["PP3E_TOT"], pl.Float64)
+        self.assertEqual(INDIVIDUAL_SCHEMA["PP3F_TOT"], pl.Float64)
         self.assertEqual(INDIVIDUAL_SCHEMA["P47T"], pl.Int64)
         self.assertEqual(INDIVIDUAL_SCHEMA["PONDIIO"], pl.Int32)
         self.assertEqual(INDIVIDUAL_SCHEMA["IPCF"], pl.Float64)

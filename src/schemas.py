@@ -22,6 +22,10 @@ Notes on minor INDEC PDF discrepancies:
   (expansion weight, matching ``PONDERA``, ``PONDII``, ``PONDIH``).
 - ``IPCF`` is listed as N(12) in Hogar (p. 12) and N(12,2) in Personas (p. 33);
   typed as ``pl.Float64`` in both.
+- ``PP3E_TOT`` and ``PP3F_TOT`` (weekly hours worked) are listed as integer
+  hours in the PDF, but INDEC's 2020-2T through 2021-3T microdata contain
+  fractional values (e.g. ``47.5``, ``22.4``); typed as ``pl.Float64`` to
+  preserve them without coercing to null.
 - ``CH05`` (birth date, ``date`` in PDF) is kept as ``pl.String`` to preserve
   INDEC's ``dd/mm/yyyy`` strings and placeholder dates without data loss.
 """
@@ -215,8 +219,8 @@ INDIVIDUAL_SCHEMA: dict[str, pl.DataType] = {
     # Ocupados (p. 20)
     "PP03C": pl.Int8,
     "PP03D": pl.Int8,
-    "PP3E_TOT": pl.Int32,
-    "PP3F_TOT": pl.Int32,
+    "PP3E_TOT": pl.Float64,
+    "PP3F_TOT": pl.Float64,
     "PP03G": pl.Int8,
     "PP03H": pl.Int8,
     "PP03I": pl.Int8,

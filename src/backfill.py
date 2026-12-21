@@ -6,9 +6,18 @@ import shutil
 import re
 from tqdm import tqdm
 import polars as pl
-from src.merge import align_and_concat
+from src.merge import align_and_concat, save_dataframe_as_zip
 from src.models import Quarter
 from src.quality import read_eph_table
+
+
+def create_key_list(last_quarter, start_quarter='16-2T'):
+    quarters = Quarter.parse(start_quarter).range_to(Quarter.parse(last_quarter))
+    return [q.code for q in quarters]
+
+
+def create_url_list(key_list):
+    return [Quarter.parse(key).indec_url() for key in key_list]
 
 
 def create_known_urls(last_known_quarter='24-1T'):
