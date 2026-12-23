@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from pathlib import Path
 
 from src.discovery import (
-    find_new_quarters,
+    discover_new_quarters,
     read_last_known_quarter,
     write_last_known_quarter,
 )
@@ -18,12 +19,127 @@ from src.download import (
     extract_release_csvs,
 )
 from src.merge import merge_dataset, save_dataframe_as_zip
-from src.models import PipelineConfig, QualityReport, Quarter
+from src.models import DiscoveryResult, PipelineConfig, QualityReport, Quarter
 from src.quality import QualityCheckError, read_and_validate_eph_table
 from src.releases import build_release_notes, publish_release
 from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
 
 logger = logging.getLogger(__name__)
+
+
+def _emit_github_annotation(level: str, title: str, message: str) -> None:
+    """Emit a GitHub Actions workflow command annotation when running in CI."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    escaped = (
+        message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    )
+    print(f"::{level} title={title}::{escaped}", flush=True)
+
+
+def format_step_summary(
+    last_known: Quarter,
+    discovery: DiscoveryResult,
+    *,
+    reports: list[QualityReport] | None = None,
+    release_url: str | None = None,
+    dry_run: bool = False,
+    draft: bool = False,
+    skip_upload: bool = False,
+) -> str:
+    """Build a Markdown summary of discovery and pipeline results for GitHub Actions."""
+    if discovery.catalog_succeeded:
+        latest_str = (
+            f"`{discovery.catalog_latest.code}`"
+            if discovery.catalog_latest is not None
+            else "none"
+        )
+        catalog_status = (
+            f"OK — {discovery.catalog_count} quarter(s) indexed (latest: {latest_str})"
+        )
+    else:
+        catalog_status = (
+            "Unavailable or 0 quarters parsed (fell back to Layer 2 URL probing)"
+        )
+
+    probed_str = (
+        ", ".join(f"`{q.code}`" for q in discovery.probed_quarters)
+        if discovery.probed_quarters
+        else "none"
+    )
+
+    if not discovery.discovered:
+        lines = [
+            "## EPH Discovery: No new `.zip` files found",
+            "",
+            f"- **Last known quarter**: `{last_known.code}`",
+            f"- **Layer 1 (INDEC HTML catalog)**: {catalog_status}",
+            f"- **Layer 2 (fallback URL probe)**: Probed {probed_str} — none available",
+        ]
+        return "\n".join(lines)
+
+    count = len(discovery.discovered)
+    lines = [
+        f"## EPH Discovery: Found {count} new quarter(s)",
+        "",
+        "| Quarter | Discovery Layer | Source URL |",
+        "| --- | --- | --- |",
+    ]
+    used_fallback = False
+    for quarter, item in discovery.discovered.items():
+        if item.layer == "fallback_probe":
+            used_fallback = True
+        lines.append(f"| `{quarter.code}` | {item.layer_label} | `{item.url}` |")
+
+    lines.append("")
+    lines.append(f"- **Previous last known quarter**: `{last_known.code}`")
+    lines.append(f"- **Layer 1 (INDEC HTML catalog)**: {catalog_status}")
+
+    if used_fallback:
+        lines.extend(
+            [
+                "",
+                "> **Warning:** One or more quarters were found via "
+                "**Layer 2 (fallback URL probe)** instead of "
+                "**Layer 1 (INDEC HTML catalog)**. Check whether INDEC changed "
+                "the Bases de Datos page markup or delayed updating the page.",
+            ]
+        )
+
+    if release_url:
+        lines.append(f"- **GitHub Release**: {release_url}")
+    elif dry_run:
+        lines.append("- **Run mode**: `dry-run` (no release uploaded or state updated)")
+    elif draft:
+        lines.append("- **Run mode**: `draft` (state file not updated)")
+    elif skip_upload:
+        lines.append("- **Run mode**: `skip-upload` (built local ZIPs only)")
+
+    if reports:
+        failed = [r for r in reports if not r.passed]
+        status_text = (
+            f"FAILED ({len(failed)}/{len(reports)} check(s) failed)"
+            if failed
+            else f"PASSED ({len(reports)}/{len(reports)} table(s))"
+        )
+        lines.append(f"- **Data quality checks**: {status_text}")
+
+    return "\n".join(lines)
+
+
+def write_github_step_summary(
+    markdown: str,
+    *,
+    summary_path: str | Path | None = None,
+) -> bool:
+    """Append ``markdown`` to ``GITHUB_STEP_SUMMARY`` when available."""
+    target = summary_path if summary_path is not None else os.environ.get("GITHUB_STEP_SUMMARY")
+    if not target:
+        return False
+    path = Path(target)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(markdown.rstrip() + "\n\n")
+    return True
 
 
 def run_pipeline(
@@ -44,20 +160,54 @@ def run_pipeline(
     last_known = read_last_known_quarter(cfg.state_file)
     logger.info("Last known quarter: %s", last_known.code)
 
-    new_quarter_urls = find_new_quarters(
+    discovery = discover_new_quarters(
         last_known, n_quarters=cfg.lookahead_quarters
     )
-    if not new_quarter_urls:
-        logger.info("There's no new data.")
+    if not discovery.discovered:
+        if discovery.catalog_succeeded:
+            latest_code = (
+                discovery.catalog_latest.code
+                if discovery.catalog_latest is not None
+                else "none"
+            )
+            msg = (
+                f"No new EPH .zip files found (last known: {last_known.code}; "
+                f"Layer 1 catalog OK with {discovery.catalog_count} quarters "
+                f"through {latest_code}; Layer 2 probed "
+                f"{', '.join(q.code for q in discovery.probed_quarters)})."
+            )
+            logger.info("%s", msg)
+            _emit_github_annotation("notice", "EPH Discovery", msg)
+        else:
+            msg = (
+                f"No new EPH .zip files found (last known: {last_known.code}; "
+                f"Layer 1 catalog unavailable; Layer 2 probed "
+                f"{', '.join(q.code for q in discovery.probed_quarters)})."
+            )
+            logger.warning("%s", msg)
+            _emit_github_annotation("warning", "EPH Discovery", msg)
+        write_github_step_summary(format_step_summary(last_known, discovery))
         return None
 
+    new_quarter_urls = discovery.urls
     new_quarters = list(new_quarter_urls.keys())
     latest_quarter = new_quarters[-1]
     logger.info(
         "Found %d new quarter(s): %s",
         len(new_quarters),
-        ", ".join(q.code for q in new_quarters),
+        ", ".join(
+            f"{q.code} [{discovery.discovered[q].layer_label}]"
+            for q in new_quarters
+        ),
     )
+    for quarter in new_quarters:
+        item = discovery.discovered[quarter]
+        level = "warning" if item.layer == "fallback_probe" else "notice"
+        _emit_github_annotation(
+            level,
+            f"EPH Discovery ({quarter.code})",
+            f"Found {quarter.code} via {item.layer_label}: {item.url}",
+        )
 
     # 2. Download previous release and new INDEC ZIPs
     hogar_rel_zip, ind_rel_zip = download_release_zips(repo=cfg.repo)
@@ -102,6 +252,16 @@ def run_pipeline(
 
     failed_reports = [r for r in reports if not r.passed]
     if failed_reports:
+        write_github_step_summary(
+            format_step_summary(
+                last_known,
+                discovery,
+                reports=reports,
+                dry_run=dry_run,
+                draft=draft,
+                skip_upload=skip_upload,
+            )
+        )
         summary = "\n".join(r.summary() for r in failed_reports)
         raise QualityCheckError(
             f"Aborting update because {len(failed_reports)} data quality "
@@ -124,8 +284,11 @@ def run_pipeline(
     del merged_ind
 
     # 5. Upload merged ZIPs to a GitHub Release
+    release_url: str | None = None
     if not skip_upload:
-        notes = build_release_notes(new_quarters, reports=reports)
+        notes = build_release_notes(
+            new_quarters, reports=reports, discovered=discovery.discovered
+        )
         result = publish_release(
             repo=cfg.repo,
             tag=latest_quarter.code,
@@ -136,12 +299,25 @@ def run_pipeline(
             dry_run=dry_run,
         )
         if result.get("html_url"):
-            logger.info("Published GitHub release: %s", result["html_url"])
+            release_url = result["html_url"]
+            logger.info("Published GitHub release: %s", release_url)
 
     # 6. Persist updated state only on real (non-dry-run, non-draft) runs
     if not dry_run and not draft and not skip_upload:
         write_last_known_quarter(latest_quarter, cfg.state_file)
         logger.info("Updated %s to %s", cfg.state_file, latest_quarter.code)
+
+    write_github_step_summary(
+        format_step_summary(
+            last_known,
+            discovery,
+            reports=reports,
+            release_url=release_url,
+            dry_run=dry_run,
+            draft=draft,
+            skip_upload=skip_upload,
+        )
+    )
 
     return latest_quarter
 

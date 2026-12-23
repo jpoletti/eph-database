@@ -5,10 +5,25 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+from typing import Literal
 
 _QUARTER_RE = re.compile(r"^(\d{2})-([1-4])T$")
 
-INDEC_BASE_URL = "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph"
+_SPANISH_ORDINALS: dict[int, str] = {1: "er", 2: "do", 3: "er", 4: "to"}
+
+INDEC_SITE_URL = "https://www.indec.gob.ar"
+INDEC_BASE_URL = f"{INDEC_SITE_URL}/ftp/cuadros/menusuperior/eph"
+INDEC_BASES_PARTIAL_URL = f"{INDEC_SITE_URL}/Institucional/Indec/BasesDeDatos"
+INDEC_BASES_SHELL_URL = (
+    f"{INDEC_SITE_URL}/indec/web/Institucional-Indec-BasesDeDatos"
+)
+
+DiscoveryLayer = Literal["catalog", "fallback_probe"]
+
+_LAYER_LABELS: dict[DiscoveryLayer, str] = {
+    "catalog": "Layer 1 (INDEC HTML catalog)",
+    "fallback_probe": "Layer 2 (fallback URL probe)",
+}
 
 
 @dataclass(frozen=True, order=True)
@@ -62,8 +77,7 @@ class Quarter:
     def indec_url(self) -> str:
         """Build the official INDEC EPH TXT ZIP URL for this quarter."""
         if self.year == 2016:
-            ordinals = {1: "er", 2: "do", 3: "er", 4: "to"}
-            ordinal = ordinals[self.quarter]
+            ordinal = _SPANISH_ORDINALS[self.quarter]
             filename = f"EPH_usu_{self.quarter}{ordinal}Trim_{self.year}_txt.zip"
         elif self.year == 2017 and self.quarter == 1:
             filename = "EPH_usu_1er_Trim_2017_txt.zip"
@@ -71,8 +85,60 @@ class Quarter:
             filename = f"EPH_usu_{self.quarter}_Trim_{self.year}_txt.zip"
         return f"{INDEC_BASE_URL}/{filename}"
 
+    def indec_candidate_urls(self) -> list[str]:
+        """Return deduplicated candidate INDEC TXT ZIP URLs in priority order.
+
+        Starts with ``indec_url()`` (preserving exact historical URLs), then
+        includes common INDEC naming variants (ordinals with/without
+        underscores, lowercase ``trim``, and compact ``T{q}`` / ``{q}T`` forms)
+        for fallback probing when the HTML catalog is unavailable or lags
+        behind FTP uploads.
+        """
+        ordinal = _SPANISH_ORDINALS[self.quarter]
+        candidates = [
+            self.indec_url(),
+            f"{INDEC_BASE_URL}/EPH_usu_{self.quarter}_Trim_{self.year}_txt.zip",
+            f"{INDEC_BASE_URL}/EPH_usu_{self.quarter}{ordinal}_Trim_{self.year}_txt.zip",
+            f"{INDEC_BASE_URL}/EPH_usu_{self.quarter}{ordinal}Trim_{self.year}_txt.zip",
+            f"{INDEC_BASE_URL}/EPH_usu_{self.quarter}_trim_{self.year}_txt.zip",
+            f"{INDEC_BASE_URL}/EPH_usu_{self.quarter}{ordinal}_trim_{self.year}_txt.zip",
+            f"{INDEC_BASE_URL}/EPH_usu_T{self.quarter}_{self.year}_txt.zip",
+            f"{INDEC_BASE_URL}/EPH_usu_{self.quarter}T_{self.year}_txt.zip",
+        ]
+        return list(dict.fromkeys(candidates))
+
     def __str__(self) -> str:
         return self.code
+
+
+@dataclass(frozen=True)
+class DiscoveredQuarter:
+    """A newly discovered INDEC EPH quarter and which discovery layer found it."""
+
+    quarter: Quarter
+    url: str
+    layer: DiscoveryLayer
+
+    @property
+    def layer_label(self) -> str:
+        """Return a human-readable description of the discovery layer."""
+        return _LAYER_LABELS[self.layer]
+
+
+@dataclass(frozen=True)
+class DiscoveryResult:
+    """Full outcome of an INDEC discovery check, including layer diagnostics."""
+
+    discovered: dict[Quarter, DiscoveredQuarter] = field(default_factory=dict)
+    catalog_succeeded: bool = False
+    catalog_count: int = 0
+    catalog_latest: Quarter | None = None
+    probed_quarters: list[Quarter] = field(default_factory=list)
+
+    @property
+    def urls(self) -> dict[Quarter, str]:
+        """Ordered mapping of ``{Quarter: url}`` for discovered quarters."""
+        return {q: item.url for q, item in self.discovered.items()}
 
 
 @dataclass(frozen=True)

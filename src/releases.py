@@ -8,7 +8,7 @@ from pathlib import Path
 
 import requests
 
-from src.models import QualityReport, Quarter
+from src.models import DiscoveredQuarter, QualityReport, Quarter
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +18,7 @@ GITHUB_API_URL = "https://api.github.com"
 def build_release_notes(
     new_quarters: list[Quarter],
     reports: list[QualityReport] | None = None,
+    discovered: dict[Quarter, DiscoveredQuarter] | None = None,
 ) -> str:
     """Format human-readable GitHub Release notes for an update."""
     latest = new_quarters[-1].code
@@ -27,6 +28,16 @@ def build_release_notes(
         "",
         f"Newly added quarter(s): {added}.",
     ]
+    if discovered:
+        source_lines = [
+            f"- `{quarter.code}`: {discovered[quarter].layer_label} — `{discovered[quarter].url}`"
+            for quarter in new_quarters
+            if quarter in discovered
+        ]
+        if source_lines:
+            lines.append("")
+            lines.append("### Discovery Sources")
+            lines.extend(source_lines)
     if reports:
         lines.append("")
         lines.append("### Data Quality Summary")

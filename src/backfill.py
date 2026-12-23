@@ -6,6 +6,11 @@ import shutil
 import re
 from tqdm import tqdm
 import polars as pl
+from src.discovery import (
+    DEFAULT_HEADERS,
+    _is_zip_response,
+    fetch_indec_catalog_urls,
+)
 from src.merge import align_and_concat, save_dataframe_as_zip
 from src.models import Quarter
 from src.quality import read_eph_table
@@ -16,13 +21,18 @@ def create_key_list(last_quarter, start_quarter='16-2T'):
     return [q.code for q in quarters]
 
 
-def create_url_list(key_list):
-    return [Quarter.parse(key).indec_url() for key in key_list]
+def create_url_list(key_list, *, use_catalog=True):
+    catalog = fetch_indec_catalog_urls() if use_catalog else {}
+    return [
+        catalog.get(Quarter.parse(key), Quarter.parse(key).indec_url())
+        for key in key_list
+    ]
 
 
-def create_known_urls(last_known_quarter='24-1T'):
+def create_known_urls(last_known_quarter='24-1T', *, use_catalog=True):
     quarters = Quarter.parse('16-2T').range_to(Quarter.parse(last_known_quarter))
-    return {q.code: q.indec_url() for q in quarters}
+    catalog = fetch_indec_catalog_urls() if use_catalog else {}
+    return {q.code: catalog.get(q, q.indec_url()) for q in quarters}
 
 def create_folder_and_download(url_dict):
     # Create the "data" folder if it doesn't exist
@@ -33,10 +43,12 @@ def create_folder_and_download(url_dict):
     # Download the files
     for key in tqdm(url_dict, desc='Downloading files'):
         url = url_dict[key]
-        response = requests.get(url, stream=True)
+        response = requests.get(
+            url, headers=DEFAULT_HEADERS, stream=True, timeout=60
+        )
 
-        # If the website responds 
-        if response.status_code == 200:
+        # Verify Content-Type too, since INDEC returns HTTP 200 HTML for missing paths
+        if _is_zip_response(response):
             with open(f'data/zip/{key}.zip', 'wb') as f:
                 f.write(response.content)
 
@@ -44,7 +56,7 @@ def create_folder_and_download(url_dict):
             time.sleep(1)
 
         else:
-            print(f'Failed to download {key}')
+            print(f'Failed to download {key} ({url}): HTTP {response.status_code}')
 
 def check_zip_files():
     error_files = 0
