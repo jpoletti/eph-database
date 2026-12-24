@@ -1,14 +1,20 @@
 import io
 import logging
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import zipfile
 
 import requests
 
 from main import format_step_summary, write_github_step_summary
+from src.backfill import (
+    build_dataset_from_zips,
+    build_quarter_urls,
+    validate_zip_archives,
+)
 from src.discovery import (
     candidate_quarters,
     discover_new_quarters,
@@ -18,7 +24,13 @@ from src.discovery import (
     parse_indec_catalog_html,
     parse_quarter_from_filename,
 )
-from src.download import extract_new_zips
+from src.download import (
+    download_new_zips,
+    extract_new_zips,
+    extract_txt_from_zip,
+    iter_dataset_txts,
+)
+from src.merge import dataframe_to_zip_bytes
 from src.models import (
     INDEC_BASES_PARTIAL_URL,
     INDEC_BASES_SHELL_URL,
@@ -27,19 +39,43 @@ from src.models import (
     QualityReport,
     Quarter,
 )
-from src.releases import build_release_notes, publish_release
+from src.releases import (
+    build_initial_release_notes,
+    build_release_notes,
+    publish_release,
+)
+from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
 
 
-def _make_response(status_code: int, *, headers=None, json_data=None, text=""):
+def _make_response(
+    status_code: int, *, headers=None, json_data=None, text="", content=b""
+):
     resp = MagicMock()
     resp.status_code = status_code
     resp.headers = headers or {}
     resp.text = text
+    resp.content = content
     if json_data is not None:
         resp.json.return_value = json_data
     resp.__enter__.return_value = resp
     resp.__exit__.return_value = False
     return resp
+
+
+def _make_indec_zip_bytes(
+    hogar_content: bytes | None = b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH1;1;2025;4\n",
+    ind_content: bytes | None = b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH1;1;1;2025;4\n",
+    *,
+    hogar_name: str = "EPH/usu_hogar_T425.txt",
+    ind_name: str = "EPH/usu_individual_T425.txt",
+) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if hogar_content is not None:
+            zf.writestr(hogar_name, hogar_content)
+        if ind_content is not None:
+            zf.writestr(ind_name, ind_content)
+    return buf.getvalue()
 
 
 SAMPLE_BASES_HTML = """
@@ -420,6 +456,48 @@ class TestReporting(unittest.TestCase):
 
 
 class TestDownloadExtract(unittest.TestCase):
+    def test_download_new_zips_downloads_in_memory_with_optional_delay(self):
+        q1 = Quarter.parse("25-3T")
+        q2 = Quarter.parse("25-4T")
+        z1 = _make_indec_zip_bytes()
+        z2 = _make_indec_zip_bytes()
+        session = MagicMock()
+        session.get.side_effect = [
+            _make_response(
+                200, headers={"Content-Type": "application/zip"}, content=z1
+            ),
+            _make_response(
+                200,
+                headers={"Content-Type": "application/octet-stream"},
+                content=z2,
+            ),
+        ]
+
+        with patch("src.download.time.sleep") as mock_sleep:
+            zips = download_new_zips(
+                {q1: q1.indec_url(), q2: q2.indec_url()},
+                session=session,
+                delay=0.5,
+            )
+
+        self.assertEqual(list(zips.keys()), [q1, q2])
+        self.assertEqual(zips[q1].getvalue(), z1)
+        self.assertEqual(zips[q2].getvalue(), z2)
+        mock_sleep.assert_called_once_with(0.5)
+
+    def test_download_new_zips_rejects_http_200_html_response(self):
+        q = Quarter.parse("26-3T")
+        session = MagicMock()
+        session.get.return_value = _make_response(
+            200,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            content=b"<html>Not Found</html>",
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            download_new_zips({q: q.indec_url()}, session=session)
+        self.assertIn("text/html", str(ctx.exception))
+
     def test_extract_new_zips_pairs_hogar_and_individual_by_quarter(self):
         q = Quarter.parse("25-4T")
         buf = io.BytesIO()
@@ -431,9 +509,187 @@ class TestDownloadExtract(unittest.TestCase):
         self.assertIn(q, hogar)
         self.assertIn(q, ind)
         self.assertIn(b"CODUSU", hogar[q].getvalue())
+        self.assertEqual(buf.tell(), 0)
+
+    def test_extract_txt_from_zip_and_iter_dataset_txts(self):
+        q = Quarter.parse("25-4T")
+        archive = io.BytesIO(
+            _make_indec_zip_bytes(
+                hogar_content=b"CODUSU;ANO4\nH1;2025\n",
+                ind_content=b"CODUSU;ANO4\nP1;2025\n",
+                ind_name="EPH/usu_personas_T425.txt",
+            )
+        )
+
+        hogar_buf = extract_txt_from_zip(archive, "hogar", quarter=q)
+        self.assertEqual(archive.tell(), 0)
+        self.assertIn(b"H1;2025", hogar_buf.getvalue())
+
+        yielded = list(iter_dataset_txts({q: archive}, "individual"))
+        self.assertEqual(len(yielded), 1)
+        self.assertEqual(yielded[0][0], q)
+        self.assertIn(b"P1;2025", yielded[0][1].getvalue())
+        self.assertEqual(archive.tell(), 0)
+
+        missing_ind = io.BytesIO(_make_indec_zip_bytes(ind_content=None))
+        with self.assertRaises(ValueError):
+            extract_txt_from_zip(missing_ind, "individual", quarter=q)
+
+
+class TestInMemoryBackfill(unittest.TestCase):
+    def test_build_quarter_urls_prefers_catalog_and_falls_back(self):
+        session = MagicMock()
+        session.get.return_value = _make_response(200, text=SAMPLE_BASES_HTML)
+
+        urls = build_quarter_urls("16-3T", start_quarter="16-2T", session=session)
+        self.assertEqual(
+            list(urls.keys()),
+            [Quarter.parse("16-2T"), Quarter.parse("16-3T")],
+        )
+        self.assertEqual(
+            urls[Quarter.parse("16-2T")],
+            "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2doTrim_2016_txt.zip",
+        )
+        self.assertEqual(
+            urls[Quarter.parse("16-3T")],
+            Quarter.parse("16-3T").indec_url(),
+        )
+
+    def test_validate_zip_archives_passes_valid_and_reports_issues(self):
+        q1 = Quarter.parse("23-3T")
+        q2 = Quarter.parse("23-4T")
+        valid_zips = {
+            q1: io.BytesIO(_make_indec_zip_bytes()),
+            q2: io.BytesIO(_make_indec_zip_bytes()),
+        }
+        self.assertEqual(
+            validate_zip_archives(valid_zips, expected_quarters=[q1, q2]),
+            [],
+        )
+        self.assertEqual(valid_zips[q1].tell(), 0)
+
+        bad_zips = {
+            q1: io.BytesIO(b"not a zip"),
+            q2: io.BytesIO(_make_indec_zip_bytes(ind_content=None)),
+        }
+        q3 = Quarter.parse("24-1T")
+        errors = validate_zip_archives(bad_zips, expected_quarters=[q1, q2, q3])
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("24-1T" in err for err in errors))
+        self.assertTrue(any("not a valid ZIP" in err for err in errors))
+        self.assertTrue(any("missing individual" in err for err in errors))
+        self.assertEqual(bad_zips[q1].tell(), 0)
+        self.assertEqual(bad_zips[q2].tell(), 0)
+
+    def test_end_to_end_in_memory_backfill_writes_zero_files_to_disk(self):
+        q1 = Quarter.parse("23-3T")
+        q2 = Quarter.parse("23-4T")
+        zip_files = {
+            q1: io.BytesIO(
+                _make_indec_zip_bytes(
+                    hogar_content=(
+                        "CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;V5;ITF\n"
+                        "H1;1;2023;3;1;50000\n"
+                    ).encode("utf-8"),
+                    ind_content=(
+                        "CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\n"
+                        "H1;1;1;2023;3;50000\n"
+                    ).encode("utf-8"),
+                )
+            ),
+            q2: io.BytesIO(
+                _make_indec_zip_bytes(
+                    hogar_content=(
+                        "CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;V5_01;ITF\n"
+                        "H2;1;2023;4;2;120000\n"
+                    ).encode("utf-8"),
+                    ind_content=(
+                        "CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\n"
+                        "H2;1;1;2023;4;120000\n"
+                    ).encode("utf-8"),
+                )
+            ),
+        }
+
+        original_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.chdir(tmpdir)
+            try:
+                self.assertEqual(
+                    validate_zip_archives(zip_files, expected_quarters=[q1, q2]),
+                    [],
+                )
+                hogar_df, hogar_reports = build_dataset_from_zips(
+                    zip_files, dataset="hogar", schema=HOGAR_SCHEMA
+                )
+                ind_df, ind_reports = build_dataset_from_zips(
+                    zip_files, dataset="individual", schema=INDIVIDUAL_SCHEMA
+                )
+                hogar_zip_buf = dataframe_to_zip_bytes(hogar_df, "hogar_data.csv")
+                ind_zip_buf = dataframe_to_zip_bytes(
+                    ind_df, "individual_data.csv"
+                )
+                notes = build_initial_release_notes(
+                    [q1, q2], reports=[*hogar_reports, *ind_reports]
+                )
+                result = publish_release(
+                    repo="jpoletti/eph-database",
+                    tag=q2.code,
+                    asset_buffers={
+                        "hogar_data.zip": hogar_zip_buf,
+                        "individual_data.zip": ind_zip_buf,
+                    },
+                    notes=notes,
+                    dry_run=True,
+                )
+                created_entries = list(Path(tmpdir).iterdir())
+            finally:
+                os.chdir(original_cwd)
+
+        self.assertEqual(created_entries, [])
+        self.assertEqual(hogar_df.height, 2)
+        self.assertEqual(hogar_df["V5"].to_list(), [1, None])
+        self.assertEqual(hogar_df["V5_01"].to_list(), [None, 2])
+        self.assertEqual(ind_df.height, 2)
+        self.assertTrue(all(r.passed for r in [*hogar_reports, *ind_reports]))
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(
+            result["assets"], ["hogar_data.zip", "individual_data.zip"]
+        )
+
+    def test_build_dataset_from_zips_can_skip_validation(self):
+        q = Quarter.parse("23-3T")
+        zip_files = {
+            q: io.BytesIO(
+                _make_indec_zip_bytes(
+                    hogar_content=(
+                        "CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH1;1;2023;3\n"
+                    ).encode("utf-8")
+                )
+            )
+        }
+        df, reports = build_dataset_from_zips(
+            zip_files, dataset="hogar", schema=HOGAR_SCHEMA, validate=False
+        )
+        self.assertEqual(df.height, 1)
+        self.assertEqual(reports, [])
 
 
 class TestReleases(unittest.TestCase):
+    def test_build_initial_release_notes_summarizes_range_and_reports(self):
+        q1 = Quarter.parse("16-2T")
+        q2 = Quarter.parse("26-2T")
+        report = QualityReport(
+            dataset="hogar",
+            source_name="16-2T-hogar.txt",
+            row_count=18000,
+            column_count=88,
+        )
+        notes = build_initial_release_notes([q1, q2], reports=[report])
+        self.assertIn("**16-2T** through **26-2T** (2 quarters)", notes)
+        self.assertIn("Data Quality Summary (1/1 passed)", notes)
+        self.assertIn("[PASS] hogar (16-2T-hogar.txt)", notes)
+
     def test_publish_release_dry_run_makes_no_http_calls(self):
         session = MagicMock()
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -448,6 +704,22 @@ class TestReleases(unittest.TestCase):
                 dry_run=True,
                 session=session,
             )
+
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["assets"], ["hogar_data.zip"])
+        session.post.assert_not_called()
+
+    def test_publish_release_dry_run_with_asset_buffers_makes_no_http_calls(self):
+        session = MagicMock()
+        buf = io.BytesIO(b"PK\x05\x06" + b"\x00" * 18)
+
+        result = publish_release(
+            repo="jpoletti/eph-database",
+            tag="26-2T",
+            asset_buffers={"hogar_data.zip": buf},
+            dry_run=True,
+            session=session,
+        )
 
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["assets"], ["hogar_data.zip"])
@@ -486,6 +758,87 @@ class TestReleases(unittest.TestCase):
         self.assertTrue(result["draft"])
         self.assertEqual(result["assets"], ["hogar_data.zip"])
         self.assertEqual(session.post.call_count, 2)
+
+    def test_publish_release_uploads_in_memory_asset_buffers_and_resets_seek(self):
+        captured_uploads: list[tuple[str, bytes, str]] = []
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 456,
+                        "tag_name": "26-2T",
+                        "draft": False,
+                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/26-2T",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/456/assets{?name,label}",
+                    },
+                )
+            data = kwargs["data"]
+            payload = data.read() if isinstance(data, io.BytesIO) else data
+            captured_uploads.append(
+                (
+                    kwargs["params"]["name"],
+                    payload,
+                    kwargs["headers"]["Content-Type"],
+                )
+            )
+            return _make_response(201, json_data={"name": kwargs["params"]["name"]})
+
+        session = MagicMock()
+        session.post.side_effect = fake_post
+
+        hogar_buf = io.BytesIO(b"hogar-zip-bytes")
+        hogar_buf.seek(5)  # Non-zero initial cursor to verify seek(0) before upload
+        ind_bytes = b"ind-zip-bytes"
+
+        result = publish_release(
+            repo="jpoletti/eph-database",
+            tag="26-2T",
+            asset_buffers={
+                "hogar_data.zip": hogar_buf,
+                "individual_data.zip": ind_bytes,
+            },
+            token="test-token",
+            session=session,
+        )
+
+        self.assertFalse(result["dry_run"])
+        self.assertEqual(
+            result["assets"], ["hogar_data.zip", "individual_data.zip"]
+        )
+        self.assertEqual(
+            captured_uploads,
+            [
+                ("hogar_data.zip", b"hogar-zip-bytes", "application/zip"),
+                ("individual_data.zip", b"ind-zip-bytes", "application/zip"),
+            ],
+        )
+        self.assertEqual(hogar_buf.tell(), 0)
+
+    def test_publish_release_validates_assets(self):
+        with self.assertRaises(ValueError):
+            publish_release(repo="jpoletti/eph-database", tag="26-2T", dry_run=True)
+
+        with self.assertRaises(ValueError):
+            publish_release(
+                repo="jpoletti/eph-database",
+                tag="26-2T",
+                asset_buffers={"hogar_data.zip": io.BytesIO()},
+                dry_run=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            asset = Path(tmpdir) / "hogar_data.zip"
+            asset.write_bytes(b"zip-bytes")
+            with self.assertRaises(ValueError):
+                publish_release(
+                    repo="jpoletti/eph-database",
+                    tag="26-2T",
+                    asset_paths=[asset],
+                    asset_buffers={"hogar_data.zip": io.BytesIO(b"dup")},
+                    dry_run=True,
+                )
 
 
 if __name__ == "__main__":

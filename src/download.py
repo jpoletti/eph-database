@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from io import BytesIO
 import logging
 import os
 import re
+import time
+from typing import Literal
 import zipfile
 
 import requests
 
-from src.discovery import DEFAULT_HEADERS
+from src.discovery import DEFAULT_HEADERS, _is_zip_response
 from src.models import Quarter
 
 logger = logging.getLogger(__name__)
+
+DatasetName = Literal["hogar", "individual"]
 
 _HOGAR_RE = re.compile(r"hogar", re.IGNORECASE)
 _INDIVIDUAL_RE = re.compile(r"individual|personas", re.IGNORECASE)
@@ -66,20 +71,93 @@ def download_new_zips(
     *,
     session: requests.Session | None = None,
     timeout: int = 120,
+    delay: float = 0.0,
+    show_progress: bool = False,
 ) -> dict[Quarter, BytesIO]:
     """Download new INDEC quarter ZIP files into memory."""
     client = session or requests
     zip_files: dict[Quarter, BytesIO] = {}
-    for quarter, url in quarter_urls.items():
+    items = list(quarter_urls.items())
+    total = len(items)
+    iterator: object = items
+    if show_progress:
+        try:
+            from tqdm import tqdm
+
+            iterator = tqdm(items, desc="Downloading INDEC ZIPs")
+        except ImportError:
+            pass
+
+    for idx, (quarter, url) in enumerate(iterator):  # type: ignore[arg-type]
         logger.info("Downloading INDEC ZIP for %s from %s", quarter.code, url)
         response = client.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
-        if response.status_code != 200:
+        if not _is_zip_response(response):
+            content_type = response.headers.get("Content-Type", "unknown")
             raise RuntimeError(
                 f"Failed to download EPH data for {quarter.code} ({url}): "
-                f"HTTP {response.status_code}"
+                f"HTTP {response.status_code} (Content-Type: {content_type})"
             )
         zip_files[quarter] = BytesIO(response.content)
+        if delay > 0 and idx < total - 1:
+            time.sleep(delay)
+
     return zip_files
+
+
+def _find_dataset_member(
+    zf: zipfile.ZipFile, dataset: DatasetName
+) -> str | None:
+    """Return the ZIP member path for ``dataset`` ('hogar' or 'individual')."""
+    if dataset not in ("hogar", "individual"):
+        raise ValueError(
+            f"Unsupported dataset {dataset!r}; expected 'hogar' or 'individual'."
+        )
+    matched: str | None = None
+    for member in zf.namelist():
+        filename = os.path.basename(member)
+        if not filename or not filename.lower().endswith(".txt"):
+            continue
+        if _HOGAR_RE.search(filename):
+            if dataset == "hogar":
+                matched = member
+        elif _INDIVIDUAL_RE.search(filename):
+            if dataset == "individual":
+                matched = member
+    return matched
+
+
+def extract_txt_from_zip(
+    archive: BytesIO,
+    dataset: DatasetName,
+    *,
+    quarter: Quarter | None = None,
+) -> BytesIO:
+    """Extract a single dataset's ``.txt`` file from an in-memory INDEC ZIP."""
+    if dataset not in ("hogar", "individual"):
+        raise ValueError(
+            f"Unsupported dataset {dataset!r}; expected 'hogar' or 'individual'."
+        )
+    archive.seek(0)
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            member = _find_dataset_member(zf, dataset)
+            if member is None:
+                suffix = f" for {quarter.code}" if quarter is not None else ""
+                raise ValueError(
+                    f"No {dataset} .txt file found inside INDEC ZIP{suffix}."
+                )
+            return BytesIO(zf.read(member))
+    finally:
+        archive.seek(0)
+
+
+def iter_dataset_txts(
+    zip_files: dict[Quarter, BytesIO],
+    dataset: DatasetName,
+) -> Iterator[tuple[Quarter, BytesIO]]:
+    """Yield ``(quarter, txt_buffer)`` one quarter at a time from in-memory ZIPs."""
+    for quarter, archive in zip_files.items():
+        yield quarter, extract_txt_from_zip(archive, dataset, quarter=quarter)
 
 
 def extract_new_zips(
@@ -95,25 +173,11 @@ def extract_new_zips(
     individual_txts: dict[Quarter, BytesIO] = {}
 
     for quarter, archive in zip_files.items():
-        archive.seek(0)
-        with zipfile.ZipFile(archive) as zf:
-            for member in zf.namelist():
-                filename = os.path.basename(member)
-                if not filename or not filename.lower().endswith(".txt"):
-                    continue
-
-                if _HOGAR_RE.search(filename):
-                    hogar_txts[quarter] = BytesIO(zf.read(member))
-                elif _INDIVIDUAL_RE.search(filename):
-                    individual_txts[quarter] = BytesIO(zf.read(member))
-
-        if quarter not in hogar_txts:
-            raise ValueError(
-                f"No hogar .txt file found inside INDEC ZIP for {quarter.code}."
-            )
-        if quarter not in individual_txts:
-            raise ValueError(
-                f"No individual .txt file found inside INDEC ZIP for {quarter.code}."
-            )
+        hogar_txts[quarter] = extract_txt_from_zip(
+            archive, "hogar", quarter=quarter
+        )
+        individual_txts[quarter] = extract_txt_from_zip(
+            archive, "individual", quarter=quarter
+        )
 
     return hogar_txts, individual_txts

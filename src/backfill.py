@@ -1,213 +1,162 @@
-import requests
-import os
-import time
+"""In-memory backfill helpers for building the initial EPH database release."""
+
+from __future__ import annotations
+
+from io import BytesIO
+import logging
 import zipfile
-import shutil
-import re
-from tqdm import tqdm
+
 import polars as pl
-from src.discovery import (
-    DEFAULT_HEADERS,
-    _is_zip_response,
-    fetch_indec_catalog_urls,
-)
-from src.merge import align_and_concat, save_dataframe_as_zip
-from src.models import Quarter
-from src.quality import read_eph_table
+import requests
+
+from src.discovery import fetch_indec_catalog_urls
+from src.download import DatasetName, _find_dataset_member, iter_dataset_txts
+from src.merge import align_and_concat
+from src.models import QualityReport, Quarter
+from src.quality import read_and_validate_eph_table, read_eph_table
+
+logger = logging.getLogger(__name__)
 
 
-def create_key_list(last_quarter, start_quarter='16-2T'):
-    quarters = Quarter.parse(start_quarter).range_to(Quarter.parse(last_quarter))
-    return [q.code for q in quarters]
+def _coerce_quarter(value: Quarter | str) -> Quarter:
+    return value if isinstance(value, Quarter) else Quarter.parse(value)
 
 
-def create_url_list(key_list, *, use_catalog=True):
-    catalog = fetch_indec_catalog_urls() if use_catalog else {}
-    return [
-        catalog.get(Quarter.parse(key), Quarter.parse(key).indec_url())
-        for key in key_list
-    ]
+def build_quarter_urls(
+    last_quarter: Quarter | str,
+    start_quarter: Quarter | str = "16-2T",
+    *,
+    use_catalog: bool = True,
+    session: requests.Session | None = None,
+) -> dict[Quarter, str]:
+    """Build chronological INDEC TXT ZIP URLs for an initial backfill range."""
+    start = _coerce_quarter(start_quarter)
+    end = _coerce_quarter(last_quarter)
+    quarters = start.range_to(end)
+    catalog = fetch_indec_catalog_urls(session=session) if use_catalog else {}
+    return {q: catalog.get(q, q.indec_url()) for q in quarters}
 
 
-def create_known_urls(last_known_quarter='24-1T', *, use_catalog=True):
-    quarters = Quarter.parse('16-2T').range_to(Quarter.parse(last_known_quarter))
-    catalog = fetch_indec_catalog_urls() if use_catalog else {}
-    return {q.code: catalog.get(q, q.indec_url()) for q in quarters}
+def validate_zip_archives(
+    zip_files: dict[Quarter, BytesIO],
+    *,
+    expected_quarters: list[Quarter] | None = None,
+) -> list[str]:
+    """Verify in-memory INDEC ZIP integrity and expected dataset TXT members.
 
-def create_folder_and_download(url_dict):
-    # Create the "data" folder if it doesn't exist
-    if 'data' not in os.listdir():
-        os.makedirs('data')
-        os.makedirs('data/zip')
+    Checks:
+      - Every quarter in ``expected_quarters`` (when provided) was downloaded.
+      - Every archive is a valid ZIP passing CRC integrity (``testzip()``).
+      - Every archive contains both a ``hogar`` and an ``individual``/``personas``
+        ``.txt`` member.
 
-    # Download the files
-    for key in tqdm(url_dict, desc='Downloading files'):
-        url = url_dict[key]
-        response = requests.get(
-            url, headers=DEFAULT_HEADERS, stream=True, timeout=60
-        )
-
-        # Verify Content-Type too, since INDEC returns HTTP 200 HTML for missing paths
-        if _is_zip_response(response):
-            with open(f'data/zip/{key}.zip', 'wb') as f:
-                f.write(response.content)
-
-            # Try to avoid DDoS detection
-            time.sleep(1)
-
-        else:
-            print(f'Failed to download {key} ({url}): HTTP {response.status_code}')
-
-def check_zip_files():
-    error_files = 0
-    zip_dir = 'data/zip'
-
-    for file in os.listdir(zip_dir):
-        zip_path = os.path.join(zip_dir, file)
-        try:
-            with zipfile.ZipFile(zip_path, 'r') as z:
-                z.testzip()
-        except zipfile.BadZipFile:
-            error_files += 1
-            print(f'{file} is not a valid zip file')
-
-    if error_files == 0:
-        print('It looks like all the zip files are valid')
-    else:
-        print(f'Found {error_files} invalid zip file(s)')
-
-def extract_rename_and_move(key):
-    """This function extracts the .txt files from the .zip file, renames them 
-    and moves them to the correct folders (data/individual and data/hogar). To
-    simplify the code a bit it creates a folder called extracted, which it uses 
-    to store the extracted files, and it deletes the folder at the end 
-    Args:
-        key (str): the key corresponding to the quarter. Its format should be
-        yy-QT, so that, for example, 23-2T is the second quarter of 2023.
+    Returns:
+        List of error messages (empty list when all archives are valid).
     """
-    # Create the folders inside the "data" folder
-    if 'individual' not in os.listdir('data'):
-        os.mkdir('data/individual')
-    if 'hogar' not in os.listdir('data'):
-        os.mkdir('data/hogar')
+    errors: list[str] = []
 
-    # Creating the "extracted" directory
-    extr_dir = 'data/extracted'
-    if not os.path.exists(extr_dir):
-        os.makedirs(extr_dir)
+    if expected_quarters is not None:
+        missing = [q.code for q in expected_quarters if q not in zip_files]
+        if missing:
+            errors.append(f"Missing downloaded ZIP archive(s) for: {missing}")
 
-    zip_dir = f'data/zip/{key}.zip'
+    for quarter, archive in zip_files.items():
+        archive.seek(0)
+        try:
+            with zipfile.ZipFile(archive, "r") as zf:
+                bad_member = zf.testzip()
+                if bad_member is not None:
+                    errors.append(
+                        f"{quarter.code}: corrupted ZIP member '{bad_member}'"
+                    )
+                    continue
+                if _find_dataset_member(zf, "hogar") is None:
+                    errors.append(f"{quarter.code}: missing hogar .txt file")
+                if _find_dataset_member(zf, "individual") is None:
+                    errors.append(
+                        f"{quarter.code}: missing individual .txt file"
+                    )
+        except zipfile.BadZipFile:
+            errors.append(f"{quarter.code}: not a valid ZIP archive")
+        finally:
+            archive.seek(0)
 
-    # Extracting the files without the folders
-    with zipfile.ZipFile(zip_dir, 'r') as z:
-        for i in z.namelist():
-            filename = os.path.basename(i)
-            # Skip directories
-            if not filename:
-                continue
-
-            source = z.open(i)
-            target_path = os.path.join(extr_dir, filename)
-            with open(target_path, "wb") as target:
-                shutil.copyfileobj(source, target)
-            source.close()
-
-    # Regex patterns to try to avoid problems with filenames
-    hogar_re = r'[hH][oO][gG][aA][rR]'
-    individual_re = r'[iI][nN][dD][iI][vV][iI][dD][uU][aA][lL]'
-
-    # Looping over the recently extracted files
-    for filename in os.listdir(extr_dir):
-        old_path = os.path.join(extr_dir, filename)
-
-        # Finding the "hogar" data
-        if re.search(hogar_re, filename) and filename.endswith('.txt'):
-            new_filename = f'{key}-hogar.txt'
-            new_path = os.path.join('data', 'hogar', new_filename)
-            os.rename(old_path, new_path)
-
-        # Finding the "individual" data
-        elif ((re.search(individual_re, filename) or 'personas' in filename) and
-              filename.endswith('.txt')):
-            new_filename = f'{key}-individual.txt'
-            new_path = os.path.join('data', 'individual', new_filename)
-            os.rename(old_path, new_path)
-
-    # Deleting the "extracted" folder with all of its contents
-    shutil.rmtree(extr_dir)
-
-def extract_all_and_remove_folder(url_dict):
-    for key, value in url_dict.items():
-        extract_rename_and_move(key)
-    shutil.rmtree('data/zip')
-
-def check_file_existence(url_dict):
-    equal_counter = 0
-    for file in os.listdir('data/individual'):
-        for key, value in url_dict.items():
-            if file[:5] == key:
-                equal_counter += 1
-                continue
-
-    if equal_counter == len(url_dict):
-        print('All the files for the individual dataset are available.')
+    if not errors:
+        logger.info(
+            "All %d in-memory ZIP archive(s) passed integrity and member checks.",
+            len(zip_files),
+        )
     else:
-        print(f'There are {len(url_dict) - equal_counter} missing files')
+        for err in errors:
+            logger.error("ZIP validation error: %s", err)
 
-    # Checking if all the files for the hogar dataset are there
-    equal_counter = 0
-    for file in os.listdir('data/hogar'):
-        for key, value in url_dict.items():
-            if file[:5] == key:
-                equal_counter += 1
-                continue
+    return errors
 
-    if equal_counter == len(url_dict):
-        print('All the files for the hogar dataset are available.')
-    else:
-        print(f'There are {len(url_dict) - equal_counter} missing files')
 
-def read_and_format(
-    path, schema=None, schema_overrides=None, strict_columns=True
-):
-    """Read an INDEC EPH TXT file safely and enforce official column types."""
-    return read_eph_table(
-        path,
-        schema=schema or {},
-        separator=';',
-        decimal_comma=True,
-        source_name=str(path),
-        schema_overrides=schema_overrides,
-        strict_columns=strict_columns,
-    )
+def build_dataset_from_zips(
+    zip_files: dict[Quarter, BytesIO],
+    *,
+    dataset: DatasetName,
+    schema: dict[str, pl.DataType],
+    schema_overrides: dict[str, pl.DataType] | None = None,
+    strict_columns: bool = True,
+    validate: bool = True,
+) -> tuple[pl.DataFrame, list[QualityReport]]:
+    """Stream-extract, parse, optionally validate, and merge one dataset in memory.
 
-def process_txt_files(
-    file_paths, schema=None, schema_overrides=None, strict_columns=True
-):
-    """Read and merge multiple INDEC EPH TXT files with dtype validation."""
-    final_df = None
-    effective_schema = dict(schema) if schema else {}
+    Extracts one quarter's ``.txt`` file at a time from ``zip_files`` and
+    discards each raw buffer immediately after parsing so peak RAM remains low
+    during multi-year backfills.
+    """
+    if not zip_files:
+        raise ValueError("zip_files must not be empty.")
+
+    effective_schema = dict(schema)
     if schema_overrides:
         effective_schema.update(schema_overrides)
 
-    for index, path_str in enumerate(file_paths):
-        # Read and format the current file
-        current_df = read_and_format(
-            path_str,
-            schema=schema,
-            schema_overrides=schema_overrides,
-            strict_columns=strict_columns,
-        )
+    final_df: pl.DataFrame | None = None
+    reports: list[QualityReport] = []
 
-        # Printing for debugging purposes
-        print(f"Processing file: {path_str},", "shape:", current_df.shape)
+    for quarter, txt_buf in iter_dataset_txts(zip_files, dataset):
+        source_name = f"{quarter.code}-{dataset}.txt"
+        if validate:
+            current_df, report = read_and_validate_eph_table(
+                txt_buf,
+                schema=schema,
+                dataset=dataset,
+                expected_quarter=quarter,
+                separator=";",
+                decimal_comma=True,
+                source_name=source_name,
+                schema_overrides=schema_overrides,
+                strict_columns=strict_columns,
+            )
+            reports.append(report)
+            logger.info("%s", report.summary())
+        else:
+            current_df = read_eph_table(
+                txt_buf,
+                schema=schema,
+                separator=";",
+                decimal_comma=True,
+                source_name=source_name,
+                schema_overrides=schema_overrides,
+                strict_columns=strict_columns,
+            )
+            logger.info(
+                "Processed %s: shape=%s", source_name, current_df.shape
+            )
 
-        if index == 0:
-            # Initialize with the first file
+        del txt_buf
+
+        if final_df is None:
             final_df = current_df
         else:
             final_df = align_and_concat(
                 final_df, current_df, schema=effective_schema
             )
+        del current_df
 
-    return final_df
+    assert final_df is not None
+    return final_df, reports

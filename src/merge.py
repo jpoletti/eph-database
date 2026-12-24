@@ -155,6 +155,24 @@ def read_text_and_merge(
     )
 
 
+def dataframe_to_zip_bytes(
+    df: pl.DataFrame,
+    csv_filename: str,
+) -> io.BytesIO:
+    """Serialize a Polars DataFrame as a CSV inside an in-memory ZIP archive."""
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(
+        zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED
+    ) as zf:
+        with zf.open(csv_filename, mode="w", force_zip64=True) as member:
+            df.write_csv(member)
+
+    zip_buffer.seek(0)
+    size_mb = zip_buffer.getbuffer().nbytes / (1024 * 1024)
+    logger.info("Compressed %s in memory (%.2f MB)", csv_filename, size_mb)
+    return zip_buffer
+
+
 def save_dataframe_as_zip(
     df: pl.DataFrame,
     zip_filepath: str | Path,
@@ -162,14 +180,11 @@ def save_dataframe_as_zip(
 ) -> Path:
     """Save a Polars DataFrame as a CSV compressed inside a ZIP archive."""
     output_path = Path(zip_filepath)
-    csv_buffer = io.BytesIO()
-    df.write_csv(csv_buffer)
-
     with zipfile.ZipFile(
         output_path, mode="w", compression=zipfile.ZIP_DEFLATED
     ) as zf:
-        csv_buffer.seek(0)
-        zf.writestr(csv_filename, csv_buffer.getvalue())
+        with zf.open(csv_filename, mode="w", force_zip64=True) as member:
+            df.write_csv(member)
 
     logger.info("Saved compressed dataset to %s", output_path)
     return output_path

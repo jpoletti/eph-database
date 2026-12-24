@@ -1,10 +1,19 @@
 import io
 import logging
+from pathlib import Path
+import tempfile
 import unittest
+import zipfile
 
 import polars as pl
 
-from src.merge import align_and_concat, read_text_and_merge
+from src.download import extract_release_csvs
+from src.merge import (
+    align_and_concat,
+    dataframe_to_zip_bytes,
+    read_text_and_merge,
+    save_dataframe_as_zip,
+)
 from src.models import Quarter
 from src.quality import (
     UnexpectedColumnsError,
@@ -263,6 +272,77 @@ class TestQualityChecks(unittest.TestCase):
         )
         self.assertFalse(bad_report.passed)
         self.assertEqual(bad_report.unexpected_quarters, [(2025, 3)])
+
+
+class TestZipSerialization(unittest.TestCase):
+    def test_dataframe_to_zip_bytes_round_trips_in_memory(self):
+        hogar_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2"],
+                "NRO_HOGAR": pl.Series([1, 2], dtype=pl.Int8),
+                "ANO4": pl.Series([2025, 2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4, 4], dtype=pl.Int8),
+                "ITF": pl.Series([500000, None], dtype=pl.Int64),
+                "IPCF": pl.Series([125000.5, 0.0], dtype=pl.Float64),
+            }
+        )
+        ind_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "NRO_HOGAR": pl.Series([1], dtype=pl.Int8),
+                "COMPONENTE": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4], dtype=pl.Int8),
+            }
+        )
+
+        hogar_zip = dataframe_to_zip_bytes(hogar_df, "hogar_data.csv")
+        ind_zip = dataframe_to_zip_bytes(ind_df, "individual_data.csv")
+
+        self.assertEqual(hogar_zip.tell(), 0)
+        with zipfile.ZipFile(hogar_zip, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            self.assertEqual(zf.namelist(), ["hogar_data.csv"])
+
+        hogar_csv, ind_csv = extract_release_csvs(hogar_zip, ind_zip)
+        restored_hogar = read_eph_table(
+            hogar_csv,
+            schema=HOGAR_SCHEMA,
+            separator=",",
+            decimal_comma=False,
+        )
+        restored_ind = read_eph_table(
+            ind_csv,
+            schema=INDIVIDUAL_SCHEMA,
+            separator=",",
+            decimal_comma=False,
+        )
+
+        self.assertEqual(restored_hogar.to_dict(as_series=False), hogar_df.to_dict(as_series=False))
+        self.assertEqual(restored_ind.to_dict(as_series=False), ind_df.to_dict(as_series=False))
+
+    def test_save_dataframe_as_zip_streaming_round_trips(self):
+        df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2"],
+                "ANO4": pl.Series([2025, 2025], dtype=pl.Int16),
+                "ITF": pl.Series([1000, 2000], dtype=pl.Int64),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "hogar_data.zip"
+            saved = save_dataframe_as_zip(df, zip_path, "hogar_data.csv")
+            self.assertEqual(saved, zip_path)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                self.assertIsNone(zf.testzip())
+                self.assertEqual(zf.namelist(), ["hogar_data.csv"])
+                restored = read_eph_table(
+                    io.BytesIO(zf.read("hogar_data.csv")),
+                    schema=HOGAR_SCHEMA,
+                    separator=",",
+                    decimal_comma=False,
+                )
+        self.assertEqual(restored.to_dict(as_series=False), df.to_dict(as_series=False))
 
 
 if __name__ == "__main__":
