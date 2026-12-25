@@ -1,0 +1,371 @@
+{
+  "16-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2doTrim_2016_txt.zip",
+    "etag": "\"f21b979c1241d21:0\"",
+    "last_modified": "Thu, 17 Nov 2016 20:38:53 GMT",
+    "content_length": 3058192,
+    "zip_sha256": "3fba3f33fa1e59fe98d638a05bfbc1f4b91bdc6c985609cc01c499ec327ec3b6",
+    "hogar_txt_sha256": "276af48fd05529e656bc49b3500c8b0dbc93b0c7985ee056392683074f4c31fa",
+    "individual_txt_sha256": "2373b6b0700f1f2a3d9a1835b9436cdc3abdc99ff4c68ddbd02658c06266b7b5"
+  },
+  "16-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3erTrim_2016_txt.zip",
+    "etag": "\"2acef074f27bd21:0\"",
+    "last_modified": "Tue, 31 Jan 2017 18:47:22 GMT",
+    "content_length": 3100300,
+    "zip_sha256": "bed8d2285508a1c29fcd13defb3cdeecd52324a4bb17a18e337d00f37bc54b0a",
+    "hogar_txt_sha256": "c38f1633870dd76e4914ad209603b071f2e7c529da5c7de69eb3fac1a1ee1caa",
+    "individual_txt_sha256": "74aaca97cc6c4d64210ea47274bab4d99c07ecae2523c6a92abe106fd2d1021e"
+  },
+  "16-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4toTrim_2016_txt.zip",
+    "etag": "\"a66a5d32bbcad21:0\"",
+    "last_modified": "Fri, 12 May 2017 01:00:49 GMT",
+    "content_length": 3092490,
+    "zip_sha256": "9a721a91b01a42bfb6a8bb623f0f41653486f21be577d747d92eb4f0658c715e",
+    "hogar_txt_sha256": "118c8fadff691a05b8007f8c9c396537824cd1d42b10e1c2829a4f3ebedfcdcf",
+    "individual_txt_sha256": "d36130938b394293a6a93add11a7bae0c637eea0391d0c3b2669b25000c3dcae"
+  },
+  "17-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1er_Trim_2017_txt.zip",
+    "etag": "\"248d8a7961d31:0\"",
+    "last_modified": "Thu, 20 Jul 2017 20:23:20 GMT",
+    "content_length": 3048219,
+    "zip_sha256": "03a73372aa0d3372f560501c6b77cd18df481e51cfaddd252eda51b3e0a8172b",
+    "hogar_txt_sha256": "d41c2dc151b63b881102d9dedb268f45cd3ba97bd4888beb447b0ed46b90ee3a",
+    "individual_txt_sha256": "25b82e5250bc8bde0913a225ae687a7328dbc182b4723f69dff03ba89d38d283"
+  },
+  "17-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2017_txt.zip",
+    "etag": "\"d6636f443e4fd31:0\"",
+    "last_modified": "Fri, 27 Oct 2017 16:11:37 GMT",
+    "content_length": 3244184,
+    "zip_sha256": "0b844fb14c06ed328999d57cf0c273061d6402771fbd7419b2c8659ce8b3b31b",
+    "hogar_txt_sha256": "2d9b6d7eb9c47ea41a7835f8e6e9cb6b36ad2fa6897a80b032e59c4abbb29e5b",
+    "individual_txt_sha256": "2a2f5f5f725bd5e73250fd2f4dc45fa8646a2b9a13c25757d3599cbb30dc43d7"
+  },
+  "17-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2017_txt.zip",
+    "etag": "\"50db2a96d5c2d31:0\"",
+    "last_modified": "Fri, 23 Mar 2018 18:34:32 GMT",
+    "content_length": 3107083,
+    "zip_sha256": "a08d9911c2e85a9ea240c64c2471c2fdcaeab5be3be5222d232fc05dc4668e19",
+    "hogar_txt_sha256": "06214c73a08341da10c811230b6c10e7de3f80ba7801d067c27e32d88cee98df",
+    "individual_txt_sha256": "167f2486a48c3058d87e1c4f99c599c428840a02fdbc883df57d28baaf245a04"
+  },
+  "17-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2017_txt.zip",
+    "etag": "\"764c7aa0c3e3d31:0\"",
+    "last_modified": "Fri, 04 May 2018 16:19:07 GMT",
+    "content_length": 3033550,
+    "zip_sha256": "bedad5f49933b4d0d88c47dbeab113844b0c7ed11bef77987bd9ee4767bf70d9",
+    "hogar_txt_sha256": "fd0ee7d18d603aeee1445e01284d6d43910d938794241373595db5e6ee1fa1b1",
+    "individual_txt_sha256": "87e82de2d61ab17a89a4f97966e810d16636b841630eda1a8766907bc684d952"
+  },
+  "18-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2018_txt.zip",
+    "etag": "\"f5e173a552bd41:0\"",
+    "last_modified": "Fri, 03 Aug 2018 18:10:14 GMT",
+    "content_length": 3096721,
+    "zip_sha256": "cfb96074a6976bcc011df87a922e87c9ae581d1f31dc003abab383db6968e6fa",
+    "hogar_txt_sha256": "d9a34651c5c087938b212a00122aca81d0da6730dc317ec0bc6afaf4368ef7c7",
+    "individual_txt_sha256": "526fe331918238f05546f041de33c81b9de02a2b966f5b7510ac8c43c72b6139"
+  },
+  "18-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2018_txt.zip",
+    "etag": "\"685e1c68977d41:0\"",
+    "last_modified": "Thu, 08 Nov 2018 17:32:29 GMT",
+    "content_length": 2921791,
+    "zip_sha256": "c3aebd1c8d68167fe4bd800ee332458626bcc56a026387bf0ba9ac09f7177463",
+    "hogar_txt_sha256": "53b71dfb0eb595ad55d01c5465a1e63080a08f7cf6bebf0b5dad8155c1bc318d",
+    "individual_txt_sha256": "eb6ed185bccdb545be67ffee9b5d42f5c6da1148982893232bd2e03300fd036d"
+  },
+  "18-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2018_txt.zip",
+    "etag": "\"58ff9bf0dabfd41:0\"",
+    "last_modified": "Fri, 08 Feb 2019 18:20:16 GMT",
+    "content_length": 2928640,
+    "zip_sha256": "8354432b1a3280cffb8e38eb6574a55750641b76b35d2b1021425d0c6a7d7d5b",
+    "hogar_txt_sha256": "ade80ae280fe97f29b4da9f32aa8b0f72d6976c1615b2d3840fc94b3397cc195",
+    "individual_txt_sha256": "7abc9a15a57d983c5d895c9da48185e4cce880c0f497d2da8791e22c97969a6a"
+  },
+  "18-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2018_txt.zip",
+    "etag": "\"1ac7f581597d51:0\"",
+    "last_modified": "Fri, 10 May 2019 17:55:09 GMT",
+    "content_length": 3085714,
+    "zip_sha256": "795ef4f0b4d0725dc9ef4739dbf96fd7df07b8b4db9c532f23e3d22230b4baae",
+    "hogar_txt_sha256": "6fb84801059eaf9416a9782f071ea028dc576e050cb8b83d93e4a0dfb03ac050",
+    "individual_txt_sha256": "5f92299e2cd68e6545de70257cc40b603a1430e3b8d441b9456976dd59ae535e"
+  },
+  "19-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2019_txt.zip",
+    "etag": "\"8ce2fc5a5f49d51:0\"",
+    "last_modified": "Fri, 02 Aug 2019 18:23:17 GMT",
+    "content_length": 3377209,
+    "zip_sha256": "d48e6c448d21ae6a19e784e4fbcbc04a4dd3f7b1e6b9191a67fe564dea9c1984",
+    "hogar_txt_sha256": "fd0935fa894c32e5059436cffaf7487656f1e06f6155828ffe04ee592fe65342",
+    "individual_txt_sha256": "b1aafc3b98eaab062f0c16a1ec6bbbc1396f3966731ef1396f353b2f51eda0bf"
+  },
+  "19-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2019_txt.zip",
+    "etag": "\"33ea5516896d51:0\"",
+    "last_modified": "Fri, 08 Nov 2019 19:11:25 GMT",
+    "content_length": 3069931,
+    "zip_sha256": "ad2406f8fa8def5ab261127b224f50a4c3bdf2feca2af4fcc1499a90dd44f240",
+    "hogar_txt_sha256": "af80addb12c468e32475282c792ceae51ffee804c522960bbac0f7a4846ae378",
+    "individual_txt_sha256": "74ecd2a129ad1eb15536124496775aeea097711ba951995448b9651fa3cf2214"
+  },
+  "19-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2019_txt.zip",
+    "etag": "\"3c692d9a5be3d51:0\"",
+    "last_modified": "Fri, 14 Feb 2020 17:24:24 GMT",
+    "content_length": 3000521,
+    "zip_sha256": "e9798c1677b09125f4ab95f9a2c71d9f1889400546b3cf9554493602dfbf564e",
+    "hogar_txt_sha256": "39cce3ff55705bdd82b5ba04bf89638b28cbe98cbfffffc233bfc81a5caf9849",
+    "individual_txt_sha256": "d4173a268729adfd8717164cdfa265a4c2a066194cee971769239fbd6db962f4"
+  },
+  "19-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2019_txt.zip",
+    "etag": "\"82c33386525d61:0\"",
+    "last_modified": "Fri, 08 May 2020 18:18:11 GMT",
+    "content_length": 3208230,
+    "zip_sha256": "b855792c3001727ac603b1c53586ff871c50a6bac2100b850028a8e5fc4c0289",
+    "hogar_txt_sha256": "b5198dccc74fb9c402ce4d2f3373fdb3ff825747ec927f44732a233f38ebd873",
+    "individual_txt_sha256": "1b010492853147c682ac83c0836a51c81e54bab870ee6fc9920bf51268912666"
+  },
+  "20-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2020_txt.zip",
+    "etag": "\"06af171c369d61:0\"",
+    "last_modified": "Mon, 03 Aug 2020 18:25:20 GMT",
+    "content_length": 2797800,
+    "zip_sha256": "6add1735bd698b4e9a3ee74d34519b284776c7cf79575250f88f15a1e3e2397d",
+    "hogar_txt_sha256": "9a25258a872002b48c25e43d0e126c9bee3e1536a2193cab3809fa6ffa663973",
+    "individual_txt_sha256": "25af922c93332797b8700d9b054296b064564f6c438ca30bf038210620981c0a"
+  },
+  "20-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2020_txt.zip",
+    "etag": "\"67604efb69b4d61:0\"",
+    "last_modified": "Fri, 06 Nov 2020 18:23:53 GMT",
+    "content_length": 1910484,
+    "zip_sha256": "020f8864d1c85dd980c71b9e59cb3c1c0fd45840f18a88db165b6d131ff44cf4",
+    "hogar_txt_sha256": "7feb37845ddd0a703f63f31fe8f7cc3bb00f411a448ede51f59e2aacf2ef5256",
+    "individual_txt_sha256": "f71d45993dfb6260cd49236be9a81ba77977464dee69d7b343536256c08d74ad"
+  },
+  "20-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2020_txt.zip",
+    "etag": "\"11fb642b691d71:0\"",
+    "last_modified": "Fri, 12 Feb 2021 18:02:04 GMT",
+    "content_length": 2058994,
+    "zip_sha256": "e3fb9052df8145738c7cfcbabcbe64aef4860bcb6dddc955f8bd85339c95e6e7",
+    "hogar_txt_sha256": "ccf578275214f770f24a22a92e3dcd88ff77e0d06304d7558b6a215a39e19033",
+    "individual_txt_sha256": "45edbc3b971f805290a5729b07199e23179d90cbb33186be370b439a21710c40"
+  },
+  "20-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2020_txt.zip",
+    "etag": "\"c54efea6356d81:0\"",
+    "last_modified": "Fri, 22 Apr 2022 16:13:35 GMT",
+    "content_length": 2816774,
+    "zip_sha256": "7d24ef255d1ee3b052ec4edc215a0bc78edc958aedfb639ea882777c472eefdf",
+    "hogar_txt_sha256": "9d496019588474d548686b979853e1c20c63a12b9ce67bb367343ea4a6145bfe",
+    "individual_txt_sha256": "2636893536cc072d0c583848b3d9bf0632bf3dee17991934f3654816f9443702"
+  },
+  "21-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2021_txt.zip",
+    "etag": "\"19367645c89d71:0\"",
+    "last_modified": "Wed, 04 Aug 2021 18:10:33 GMT",
+    "content_length": 2579416,
+    "zip_sha256": "6ecf5826c3c9440cff179d7bd15616ea78c26df8038ab68899052f57d5de2502",
+    "hogar_txt_sha256": "a93dbb6fa604fc6623ff28a290722734fbaa79071fda13e4d907bde8221a96d6",
+    "individual_txt_sha256": "01e2b6563eab8c9d3086aebff3f2e20ce132c8cef0d367d8dab032f0f4191b0b"
+  },
+  "21-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2021_txt.zip",
+    "etag": "\"336f32356fd2d71:0\"",
+    "last_modified": "Fri, 05 Nov 2021 18:01:50 GMT",
+    "content_length": 2578874,
+    "zip_sha256": "93eb998e2139f5e875778aa7c04520c826ad587b60d6d03aab0c7d0cacbd94c5",
+    "hogar_txt_sha256": "f7c6250227159990b85515608e694f84cac695c46130e745024cbb467202600b",
+    "individual_txt_sha256": "045e903129e5bf071684de6f43af66143daa9c2199618f2cf73c9665235ea26b"
+  },
+  "21-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2021_txt.zip",
+    "etag": "\"057aa73691fd81:0\"",
+    "last_modified": "Fri, 11 Feb 2022 17:04:38 GMT",
+    "content_length": 2546784,
+    "zip_sha256": "c2032960feb2da53d2ade5cf02ef6320e7e6b8de13df826b6dd7526828f4df93",
+    "hogar_txt_sha256": "58f5c33137e55d271833f4cb824265765346f58735028a38a4604e74f104f88f",
+    "individual_txt_sha256": "c94df6a5213f9fff60ed700d1abd3e2b796ee408c45f74a3071d9fa91d170e1a"
+  },
+  "21-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2021_txt.zip",
+    "etag": "\"308798d9bd6ed81:0\"",
+    "last_modified": "Mon, 23 May 2022 15:57:48 GMT",
+    "content_length": 2977541,
+    "zip_sha256": "46b1b788740264ae8251a963dc6b327777580a1ecc65751162536c45c4785080",
+    "hogar_txt_sha256": "d650ba8606f8ee0aee27550c3de70e7736d3404cbf1f0ca783c7bc896c8fcf9a",
+    "individual_txt_sha256": "762815ec0e26ad4c38a642a0ccc2f386083ab946cfe602e32534df4e7e186440"
+  },
+  "22-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2022_txt.zip",
+    "etag": "\"503ed63028a8d81:0\"",
+    "last_modified": "Thu, 04 Aug 2022 17:32:37 GMT",
+    "content_length": 2810223,
+    "zip_sha256": "5bb61cabe45a972b708609865bd1592e66fad3b421e98e5ee467f5a50aa4f2f1",
+    "hogar_txt_sha256": "7469cfe29e3ef5f7a0717ac08a077c2bd4910e27ed9abd0e8853dd3f503da475",
+    "individual_txt_sha256": "e953f8920d5ceaf44fe44fa989aab2120a330a9842f35bfe5581f105133a892c"
+  },
+  "22-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2022_txt.zip",
+    "etag": "\"61c9e1eb78f0d81:0\"",
+    "last_modified": "Fri, 04 Nov 2022 18:11:55 GMT",
+    "content_length": 3137831,
+    "zip_sha256": "02dc0cd270f77efd05fc645c65ec0f31fe583d152abf210e7de1293ab1ec47b6",
+    "hogar_txt_sha256": "457d05a63db8840ed878109d0baf4c2adf9e5fb37ec9412416a57d6ace7afec9",
+    "individual_txt_sha256": "a210ffbf6eefd4208179cb0107ccec8a85a5e375fe7cb2534a56abc369981c1d"
+  },
+  "22-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2022_txt.zip",
+    "etag": "\"9aae79ee703dd91:0\"",
+    "last_modified": "Fri, 10 Feb 2023 16:58:43 GMT",
+    "content_length": 3459482,
+    "zip_sha256": "a959c28ccc20e2fd28373578a056580459a4bed13fac98e5a84c408f71d39e17",
+    "hogar_txt_sha256": "1123ee0008ba00bb4c7de767f87e60db951f1e71c8d3edde3d5854b98058610c",
+    "individual_txt_sha256": "688e2d7b0b1ab44589d0ba173dc0ebbb50cfd247963b1f5a2be6cd0791feb955"
+  },
+  "22-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2022_txt.zip",
+    "etag": "\"91fb9e40797fd91:0\"",
+    "last_modified": "Fri, 05 May 2023 17:44:33 GMT",
+    "content_length": 2794429,
+    "zip_sha256": "4b5433057710df970764d107f80832a24a7d2e29fdd3c0db0a74bda7757134bf",
+    "hogar_txt_sha256": "1c950183a31d8aa2bd4eabf2c9a87299a93cfca872839dacb79d6a549bdeaaf1",
+    "individual_txt_sha256": "42ae4e49e1f0b518cea0cab90bd83c08d093256afe985216488ee6b3cbb0df29"
+  },
+  "23-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2023_txt.zip",
+    "etag": "\"a9e1f98bf7c6d91:0\"",
+    "last_modified": "Fri, 04 Aug 2023 17:17:29 GMT",
+    "content_length": 2965565,
+    "zip_sha256": "a87097abe8abfb33d2aada09b27fdcb422606f5d84019c946b6496744526b924",
+    "hogar_txt_sha256": "cf08c391fd2a323e94612f48e73e533ce48098773ec4f9f4d0ef056b9456864c",
+    "individual_txt_sha256": "56c7b6fe2065fca6ca65c06353f4b3fa47ab6cf6fb413a7d089f643fc285feee"
+  },
+  "23-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2023_txt.zip",
+    "etag": "\"993f19c78eda1:0\"",
+    "last_modified": "Fri, 03 Nov 2023 17:10:15 GMT",
+    "content_length": 2987879,
+    "zip_sha256": "868f6bd08b9dfe778673037c3f6c66508d2a36409ecaa29b38725e157f4a4d0e",
+    "hogar_txt_sha256": "8b5f4cdfcf202328e233b25ee6caf384e5a44b4840e4f56930c6d3ac2134edaa",
+    "individual_txt_sha256": "54d504f1906203b266a17ee0868dc4b1da41b4880bb4d44d02462e1705ded5e2"
+  },
+  "23-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2023_txt.zip",
+    "etag": "\"0cec533b65ada1:0\"",
+    "last_modified": "Thu, 08 Feb 2024 17:42:36 GMT",
+    "content_length": 2971224,
+    "zip_sha256": "b278eae36817302937f9422adbb260ab3007ec5f6227aaa5ee0706cd14926bd0",
+    "hogar_txt_sha256": "7458c82c804f1e40f1e5cf7dcc7cfc99b47881550c42ccb7736adcd722630e3a",
+    "individual_txt_sha256": "e0226a613a1a135a08e9bbaa402646266746db9e9a72305b73ea7ce0f10a4593"
+  },
+  "23-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2023_txt.zip",
+    "etag": "\"35471283235fdc1:0\"",
+    "last_modified": "Wed, 26 Nov 2025 22:25:04 GMT",
+    "content_length": 3780943,
+    "zip_sha256": "d2cfd3d8c4f4df549dafec59336cca7c5b9e3ea2c573bb8406e02f84b995ff1f",
+    "hogar_txt_sha256": "ff0fe7f13802074ced066e86506e0a0dfb00161fb0dfae3fa6cf764ab636de3e",
+    "individual_txt_sha256": "40509737420593789843e06042dc936c2bba96ac1b6dcea783b026c8fec408be"
+  },
+  "24-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2024_txt.zip",
+    "etag": "\"8abd1e75235fdc1:0\"",
+    "last_modified": "Wed, 26 Nov 2025 22:24:40 GMT",
+    "content_length": 3501987,
+    "zip_sha256": "b221dd2801274f8f79895679921f4b85ca9101e07278b17af71fe4567c6a303f",
+    "hogar_txt_sha256": "6f5e28d205122b525f7c70ea315fe989c2d10482968ee30a4de78c021b085fc0",
+    "individual_txt_sha256": "a96a6e5a51aa40406a336e2b414d12671c50b93dc0a042956ed99e6eac2df01f"
+  },
+  "24-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2024_txt.zip",
+    "etag": "\"76c22f7a235fdc1:0\"",
+    "last_modified": "Wed, 26 Nov 2025 22:24:49 GMT",
+    "content_length": 3622569,
+    "zip_sha256": "7223e785cf225e2af5d8ff5042851f2652cecbe089cba6e9d4833e9e07177e1a",
+    "hogar_txt_sha256": "1834771d78de0739b83ff05a456ebf60b81ef051157b414f3a446de7a4bdfc90",
+    "individual_txt_sha256": "5c8f5e39d7d86cfaeb38200262927c7a38ea73deab878bbb7842ab83fe90d79f"
+  },
+  "24-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2024_txt.zip",
+    "etag": "\"1a51817ad5fdc1:0\"",
+    "last_modified": "Thu, 27 Nov 2025 14:49:27 GMT",
+    "content_length": 4913253,
+    "zip_sha256": "fbeacb866777759e2fcbc64e9643734bae29ec6db480dd6d532dc505505b3204",
+    "hogar_txt_sha256": "9b0be480fb62222f249be09e2e2a435dc8c870094dfe08a7d72a28f764eb8a8f",
+    "individual_txt_sha256": "3b8e863b5eac759744c342e2f589ab7d8392ca0fb3ce2f0c719120b1af7909c3"
+  },
+  "24-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2024_txt.zip",
+    "etag": "\"2235ad4e7d6cdd1:0\"",
+    "last_modified": "Wed, 04 Nov 2026 16:55:33 GMT",
+    "content_length": 3405557,
+    "zip_sha256": "dd7601c26cfd354828556a325c98147e7dd3fae71c7ab8f8393d5bef1339e214",
+    "hogar_txt_sha256": "4ba0f0adf6f873683959786ee7c6c6b81c005c8009934ac344535715ed090be0",
+    "individual_txt_sha256": "647817d02e115240137ac1f6df6536d502ed6e90bdce92259f028f2a7b3bc682"
+  },
+  "25-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2025_txt.zip",
+    "etag": "\"709472b4a3dc1:0\"",
+    "last_modified": "Fri, 01 Aug 2025 17:35:42 GMT",
+    "content_length": 3069537,
+    "zip_sha256": "1c0070ba5d4d6775bc7de444f9f81bf4b300e3d09fef5635a27a7049cec31f0c",
+    "hogar_txt_sha256": "a53a5b75a6376d804dfdf6a2ae7c0d42a1a92d499c9dafa5669455ead8424c19",
+    "individual_txt_sha256": "4770b44e85b471db88d2ce4d79a3591d4f63c27eab48979aa5a2388375f6e592"
+  },
+  "25-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2025_txt.zip",
+    "etag": "\"7f7934d9784edc1:0\"",
+    "last_modified": "Wed, 05 Nov 2025 17:23:06 GMT",
+    "content_length": 3462812,
+    "zip_sha256": "c4f92368e2590daecd566368451a80a7935515b58059518a54152ea0897ed359",
+    "hogar_txt_sha256": "3bdf99a3bdc8df286003fadef4940453cde4a5bf2c3f1fa96d797ac6e2384d43",
+    "individual_txt_sha256": "f0334b6893d257283a950929df6b2ffce5f5e81b2122cd05066e5fa99fff5b6d"
+  },
+  "25-3T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_3_Trim_2025_txt.zip",
+    "etag": "\"df72aa72196dc1:0\"",
+    "last_modified": "Wed, 04 Feb 2026 18:09:47 GMT",
+    "content_length": 2940149,
+    "zip_sha256": "02e16a62a8330fddd67bbdfb334d6638ae1ad02b6b4040851e1e5250246fa848",
+    "hogar_txt_sha256": "9a1413600443c53639fcf9617f1e600f367346f10d8d48c2b8e9c85322c072db",
+    "individual_txt_sha256": "26f59bc9cd761a3e014d3dba38ea1b1a6894de1063c7019a1270a62de9d87043"
+  },
+  "25-4T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_4_Trim_2025_txt.zip",
+    "etag": "\"92dc866113d4dc1:0\"",
+    "last_modified": "Fri, 24 Apr 2026 17:54:21 GMT",
+    "content_length": 2894565,
+    "zip_sha256": "7e523150c1da6bae28e35bfa9277d445208a6de73fc150c9f7d0d0b03c8a3473",
+    "hogar_txt_sha256": "f93753f56043afa2219d7d1dfccf1063977d8f585330f7766729da80a843b032",
+    "individual_txt_sha256": "c35232fe27888520069c8a2e9fcf933641a20bd5d6813e957f7c00ec610af1d9"
+  },
+  "26-1T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2026_txt.zip",
+    "etag": "\"312ba6fa6c23dd1:0\"",
+    "last_modified": "Mon, 03 Aug 2026 17:24:45 GMT",
+    "content_length": 3518544,
+    "zip_sha256": "d9d23945d4b1d3de362e154015fd9abacc76ed641aec6f41a805b809780c0343",
+    "hogar_txt_sha256": "364a49ce7e93cafaea94d6d95073befa5cbb8b8b3bd8173e1b97b6101e844f13",
+    "individual_txt_sha256": "d4f2d6caf794acadf4cd5a283d26d102945063a8a2100a8182bbf73d398d6a92"
+  },
+  "26-2T": {
+    "url": "https://www.indec.gob.ar/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2026_txt.zip",
+    "etag": "\"c17062da7c6cdd1:0\"",
+    "last_modified": "Wed, 04 Nov 2026 16:52:18 GMT",
+    "content_length": 2866599,
+    "zip_sha256": "2190e090829da9a967c346a64a28fea2a7db6be28a7e11a67b8ad905e4c5f715",
+    "hogar_txt_sha256": "7f26ccccaa34acaed9fdda296fd45ea385cfb049bc0e5c79f0a269bfe9c7e7b6",
+    "individual_txt_sha256": "92f350482a554097914784a9a543fb782d634d5ae11d2f2a95d30f4da8b110ee"
+  }
+}

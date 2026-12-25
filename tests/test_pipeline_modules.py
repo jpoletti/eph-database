@@ -1,3 +1,4 @@
+from datetime import date
 import io
 import logging
 import os
@@ -7,9 +8,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 import zipfile
 
+import polars as pl
 import requests
 
-from main import format_step_summary, write_github_step_summary
+from main import format_step_summary, run_pipeline, write_github_step_summary
 from src.backfill import (
     build_dataset_from_zips,
     build_quarter_urls,
@@ -30,18 +32,30 @@ from src.download import (
     extract_txt_from_zip,
     iter_dataset_txts,
 )
-from src.merge import dataframe_to_zip_bytes
+from src.manifest import (
+    check_for_revisions,
+    fingerprint_zip,
+    populate_manifest,
+    read_manifest,
+    write_manifest,
+)
+from src.merge import dataframe_to_zip_bytes, drop_quarters, merge_dataset
 from src.models import (
     INDEC_BASES_PARTIAL_URL,
     INDEC_BASES_SHELL_URL,
     DiscoveredQuarter,
     DiscoveryResult,
+    PipelineConfig,
     QualityReport,
     Quarter,
+    QuarterFingerprint,
+    RevisedQuarter,
+    RevisionCheckResult,
 )
 from src.releases import (
     build_initial_release_notes,
     build_release_notes,
+    build_release_tag,
     publish_release,
 )
 from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
@@ -839,6 +853,513 @@ class TestReleases(unittest.TestCase):
                     asset_buffers={"hogar_data.zip": io.BytesIO(b"dup")},
                     dry_run=True,
                 )
+
+    def test_build_release_tag_uses_date_suffix_for_revision_only_releases(self):
+        q_latest = Quarter.parse("26-2T")
+        q_rev = Quarter.parse("24-2T")
+        self.assertEqual(
+            build_release_tag(
+                q_latest,
+                has_new_quarters=False,
+                revised_quarters=[q_rev],
+                as_of=date(2026, 12, 25),
+            ),
+            "26-2T-20261225",
+        )
+        # When a new quarter is also added, use the new quarter code directly
+        self.assertEqual(
+            build_release_tag(
+                Quarter.parse("26-3T"),
+                has_new_quarters=True,
+                revised_quarters=[q_rev],
+                as_of=date(2026, 12, 25),
+            ),
+            "26-3T",
+        )
+
+    def test_build_release_notes_includes_revised_quarters(self):
+        q_latest = Quarter.parse("26-2T")
+        q_rev = Quarter.parse("24-2T")
+        prev_fp = QuarterFingerprint(
+            url=q_rev.indec_url(),
+            etag='"old"',
+            last_modified="Mon, 01 Jan 2025 00:00:00 GMT",
+            content_length=100,
+            zip_sha256="aaa",
+            hogar_txt_sha256="bbb",
+            individual_txt_sha256="ccc",
+        )
+        curr_fp = QuarterFingerprint(
+            url=q_rev.indec_url(),
+            etag='"new"',
+            last_modified="Tue, 02 Jan 2025 00:00:00 GMT",
+            content_length=105,
+            zip_sha256="ddd",
+            hogar_txt_sha256="eee",
+            individual_txt_sha256="ccc",
+        )
+        rev = RevisedQuarter(
+            quarter=q_rev,
+            url=q_rev.indec_url(),
+            reasons=("ETag changed", "hogar .txt SHA-256 changed"),
+            previous=prev_fp,
+            current=curr_fp,
+        )
+        notes = build_release_notes(
+            [],
+            revised={q_rev: rev},
+            latest_quarter=q_latest,
+        )
+        self.assertIn("updated through **26-2T**", notes)
+        self.assertIn("Revised quarter(s) (upstream INDEC corrections): 24-2T", notes)
+        self.assertIn("### Upstream Revisions Replaced", notes)
+        self.assertIn("hogar .txt SHA-256 changed", notes)
+
+
+class TestManifestAndRevisionDetection(unittest.TestCase):
+    def test_fingerprint_zip_and_manifest_round_trip(self):
+        q1 = Quarter.parse("24-2T")
+        q2 = Quarter.parse("24-1T")
+        z1 = io.BytesIO(
+            _make_indec_zip_bytes(
+                hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH1;1;2024;2\n",
+                ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH1;1;1;2024;2\n",
+            )
+        )
+        fp1 = fingerprint_zip(
+            z1,
+            url=q1.indec_url(),
+            etag='"abc:0"',
+            last_modified="Wed, 26 Nov 2025 22:24:49 GMT",
+            quarter=q1,
+        )
+        self.assertEqual(z1.tell(), 0)
+        self.assertEqual(fp1.content_length, z1.getbuffer().nbytes)
+        self.assertEqual(len(fp1.zip_sha256), 64)
+        self.assertEqual(len(fp1.hogar_txt_sha256), 64)
+        self.assertEqual(len(fp1.individual_txt_sha256), 64)
+
+        fp2 = QuarterFingerprint(
+            url=q2.indec_url(),
+            etag='"def:0"',
+            last_modified="Mon, 01 Jul 2024 12:00:00 GMT",
+            content_length=123,
+            zip_sha256="1" * 64,
+            hogar_txt_sha256="2" * 64,
+            individual_txt_sha256="3" * 64,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_path = Path(tmpdir) / "quarters_manifest.json"
+            self.assertEqual(read_manifest(manifest_path), {})
+
+            write_manifest({q1: fp1, q2: fp2}, manifest_path)
+            loaded = read_manifest(manifest_path)
+
+        # Sorted chronologically on write and read
+        self.assertEqual(list(loaded.keys()), [q2, q1])
+        self.assertEqual(loaded[q1], fp1)
+        self.assertEqual(loaded[q2], fp2)
+
+    def test_check_for_revisions_handles_304_metadata_refresh_and_real_revision(self):
+        q_unchanged = Quarter.parse("24-1T")
+        q_meta_only = Quarter.parse("24-2T")
+        q_revised = Quarter.parse("24-3T")
+        q_error = Quarter.parse("24-4T")
+
+        meta_zip_bytes = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH2;1;2024;2\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH2;1;1;2024;2\n",
+        )
+        orig_rev_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;ITF\nH3;1;2024;3;100\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH3;1;1;2024;3\n",
+        )
+        updated_rev_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;ITF\nH3;1;2024;3;999\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH3;1;1;2024;3\n",
+        )
+
+        fp_unchanged = fingerprint_zip(
+            io.BytesIO(meta_zip_bytes),
+            url=q_unchanged.indec_url(),
+            etag='"e1:0"',
+            last_modified="Mon, 01 Jan 2024 00:00:00 GMT",
+            quarter=q_unchanged,
+        )
+        fp_meta = fingerprint_zip(
+            io.BytesIO(meta_zip_bytes),
+            url=q_meta_only.indec_url(),
+            etag='"e2-old:0"',
+            last_modified="Mon, 01 Apr 2024 00:00:00 GMT",
+            quarter=q_meta_only,
+        )
+        fp_rev = fingerprint_zip(
+            io.BytesIO(orig_rev_zip),
+            url=q_revised.indec_url(),
+            etag='"e3-old:0"',
+            last_modified="Mon, 01 Jul 2024 00:00:00 GMT",
+            quarter=q_revised,
+        )
+        fp_err = fingerprint_zip(
+            io.BytesIO(meta_zip_bytes),
+            url=q_error.indec_url(),
+            etag='"e4:0"',
+            last_modified="Mon, 01 Oct 2024 00:00:00 GMT",
+            quarter=q_error,
+        )
+
+        manifest = {
+            q_unchanged: fp_unchanged,
+            q_meta_only: fp_meta,
+            q_revised: fp_rev,
+            q_error: fp_err,
+        }
+
+        def fake_head(url, **kwargs):
+            req_headers = kwargs.get("headers", {})
+            if url == q_unchanged.indec_url():
+                self.assertEqual(req_headers.get("If-None-Match"), '"e1:0"')
+                return _make_response(304, headers={"ETag": '"e1:0"'})
+            if url == q_meta_only.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/x-zip-compressed",
+                        "ETag": '"e2-new:0"',
+                        "Last-Modified": "Tue, 02 Apr 2024 00:00:00 GMT",
+                        "Content-Length": str(len(meta_zip_bytes)),
+                    },
+                )
+            if url == q_revised.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/x-zip-compressed",
+                        "ETag": '"e3-new:0"',
+                        "Last-Modified": "Wed, 26 Nov 2025 22:24:49 GMT",
+                        "Content-Length": str(len(updated_rev_zip)),
+                    },
+                )
+            raise requests.exceptions.ConnectionError("timeout")
+
+        def fake_get(url, **kwargs):
+            if url == q_meta_only.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/x-zip-compressed",
+                        "ETag": '"e2-new:0"',
+                        "Last-Modified": "Tue, 02 Apr 2024 00:00:00 GMT",
+                        "Content-Length": str(len(meta_zip_bytes)),
+                    },
+                    content=meta_zip_bytes,
+                )
+            if url == q_revised.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/x-zip-compressed",
+                        "ETag": '"e3-new:0"',
+                        "Last-Modified": "Wed, 26 Nov 2025 22:24:49 GMT",
+                        "Content-Length": str(len(updated_rev_zip)),
+                    },
+                    content=updated_rev_zip,
+                )
+            return _make_response(404)
+
+        session = MagicMock()
+        session.head.side_effect = fake_head
+        session.get.side_effect = fake_get
+
+        result = check_for_revisions(manifest, session=session)
+
+        self.assertEqual(result.checked_count, 4)
+        self.assertEqual(result.unchanged_count, 2)  # q_unchanged + q_meta_only
+        self.assertEqual(list(result.metadata_refreshed.keys()), [q_meta_only])
+        self.assertEqual(result.metadata_refreshed[q_meta_only].etag, '"e2-new:0"')
+        self.assertEqual(list(result.revised.keys()), [q_revised])
+        self.assertIn(q_revised, result.downloaded_zips)
+        self.assertIn(q_error, result.failed_checks)
+        self.assertEqual(session.get.call_count, 2)  # never downloaded q_unchanged
+
+    def test_populate_manifest_streams_one_quarter_at_a_time(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+        z1 = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH1;1;2024;1\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH1;1;1;2024;1\n",
+        )
+        z2 = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH2;1;2024;2\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH2;1;1;2024;2\n",
+        )
+
+        def fake_get(url, **kwargs):
+            if url == q1.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/zip",
+                        "ETag": '"q1:0"',
+                        "Last-Modified": "Mon, 01 Jul 2024 00:00:00 GMT",
+                    },
+                    content=z1,
+                )
+            if url == q2.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/zip",
+                        "ETag": '"q2:0"',
+                        "Last-Modified": "Tue, 01 Oct 2024 00:00:00 GMT",
+                    },
+                    content=z2,
+                )
+            return _make_response(404)
+
+        session = MagicMock()
+        session.get.side_effect = fake_get
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_path = Path(tmpdir) / "quarters_manifest.json"
+            manifest = populate_manifest(
+                q2,
+                start_quarter=q1,
+                manifest_path=manifest_path,
+                use_catalog=False,
+                delay=0.0,
+                session=session,
+            )
+            reloaded = read_manifest(manifest_path)
+
+        self.assertEqual(list(manifest.keys()), [q1, q2])
+        self.assertEqual(reloaded, manifest)
+        self.assertEqual(reloaded[q1].etag, '"q1:0"')
+        self.assertEqual(reloaded[q2].etag, '"q2:0"')
+
+
+class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
+    def test_merge_dataset_replaces_only_revised_quarter_and_preserves_order(self):
+        old_csv = io.BytesIO(
+            (
+                "CODUSU,NRO_HOGAR,ANO4,TRIMESTRE,ITF\n"
+                "H1,1,2024,1,100\n"
+                "H2,1,2024,2,200\n"
+                "H3,1,2024,3,300\n"
+            ).encode("utf-8")
+        )
+        revised_q2 = pl.DataFrame(
+            {
+                "CODUSU": ["H2_REV", "H2_NEW"],
+                "NRO_HOGAR": pl.Series([1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024, 2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([2, 2], dtype=pl.Int8),
+                "ITF": pl.Series([250, 275], dtype=pl.Int64),
+            }
+        )
+
+        merged = merge_dataset(
+            old_csv,
+            [revised_q2],
+            schema=HOGAR_SCHEMA,
+            replace_quarters=[Quarter.parse("24-2T")],
+        )
+
+        self.assertEqual(merged["CODUSU"].to_list(), ["H1", "H2_REV", "H2_NEW", "H3"])
+        self.assertEqual(merged["TRIMESTRE"].to_list(), [1, 2, 2, 3])
+        self.assertEqual(merged["ITF"].to_list(), [100, 250, 275, 300])
+
+        dropped = drop_quarters(merged, [Quarter.parse("24-2T")])
+        self.assertEqual(dropped["CODUSU"].to_list(), ["H1", "H3"])
+
+    def test_run_pipeline_handles_revision_only_end_to_end(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+
+        # Existing GitHub Release ZIPs containing 24-1T and old 24-2T
+        old_hogar_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2_OLD"],
+                "NRO_HOGAR": pl.Series([1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024, 2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1, 2], dtype=pl.Int8),
+                "ITF": pl.Series([100, 200], dtype=pl.Int64),
+            }
+        )
+        old_ind_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2_OLD"],
+                "NRO_HOGAR": pl.Series([1, 1], dtype=pl.Int8),
+                "COMPONENTE": pl.Series([1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024, 2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1, 2], dtype=pl.Int8),
+                "P47T": pl.Series([100, 200], dtype=pl.Int64),
+            }
+        )
+        rel_hogar_bytes = dataframe_to_zip_bytes(old_hogar_df, "hogar_data.csv").getvalue()
+        rel_ind_bytes = dataframe_to_zip_bytes(old_ind_df, "individual_data.csv").getvalue()
+
+        q1_orig_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;ITF\nH1;1;2024;1;100\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH1;1;1;2024;1;100\n",
+        )
+        q2_orig_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;ITF\nH2_OLD;1;2024;2;200\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH2_OLD;1;1;2024;2;200\n",
+        )
+        q2_revised_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;ITF\nH2_FIXED;1;2024;2;999\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH2_FIXED;1;1;2024;2;999\n",
+        )
+
+        fp1 = fingerprint_zip(
+            io.BytesIO(q1_orig_zip),
+            url=q1.indec_url(),
+            etag='"q1:0"',
+            last_modified="Mon, 01 Jul 2024 00:00:00 GMT",
+            quarter=q1,
+        )
+        fp2 = fingerprint_zip(
+            io.BytesIO(q2_orig_zip),
+            url=q2.indec_url(),
+            etag='"q2-old:0"',
+            last_modified="Tue, 01 Oct 2024 00:00:00 GMT",
+            quarter=q2,
+        )
+
+        posted_tags: list[str] = []
+
+        def fake_head(url, **kwargs):
+            if url == q1.indec_url():
+                return _make_response(304, headers={"ETag": '"q1:0"'})
+            if url == q2.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/x-zip-compressed",
+                        "ETag": '"q2-new:0"',
+                        "Last-Modified": "Wed, 26 Nov 2025 22:24:49 GMT",
+                        "Content-Length": str(len(q2_revised_zip)),
+                    },
+                )
+            return _make_response(404)
+
+        def fake_get(url, **kwargs):
+            if url == q2.indec_url():
+                return _make_response(
+                    200,
+                    headers={
+                        "Content-Type": "application/x-zip-compressed",
+                        "ETag": '"q2-new:0"',
+                        "Last-Modified": "Wed, 26 Nov 2025 22:24:49 GMT",
+                        "Content-Length": str(len(q2_revised_zip)),
+                    },
+                    content=q2_revised_zip,
+                )
+            if url.endswith("/hogar_data.zip"):
+                return _make_response(200, content=rel_hogar_bytes)
+            if url.endswith("/individual_data.zip"):
+                return _make_response(200, content=rel_ind_bytes)
+            return _make_response(404)
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                posted_tags.append(kwargs["json"]["tag_name"])
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 999,
+                        "tag_name": kwargs["json"]["tag_name"],
+                        "draft": False,
+                        "html_url": f"https://github.com/jpoletti/eph-database/releases/tag/{kwargs['json']['tag_name']}",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/999/assets{?name,label}",
+                    },
+                )
+            return _make_response(201, json_data={"name": kwargs["params"]["name"]})
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.head.side_effect = fake_head
+        mock_session.get.side_effect = fake_get
+        mock_session.post.side_effect = fake_post
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            manifest_file = tmp / "quarters_manifest.json"
+            hogar_zip = tmp / "hogar_data.zip"
+            ind_zip = tmp / "individual_data.zip"
+
+            state_file.write_text("24-2T", encoding="utf-8")
+            write_manifest({q1: fp1, q2: fp2}, manifest_file)
+
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=manifest_file,
+                hogar_zip=hogar_zip,
+                individual_zip=ind_zip,
+                lookahead_quarters=1,
+            )
+
+            with (
+                patch("main.requests.Session", return_value=mock_session),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            ):
+                result_quarter = run_pipeline(cfg)
+
+            self.assertEqual(result_quarter, q2)
+            self.assertEqual(len(posted_tags), 1)
+            self.assertRegex(posted_tags[0], r"^24-2T-\d{8}$")
+            self.assertEqual(state_file.read_text(encoding="utf-8"), "24-2T")
+
+            updated_manifest = read_manifest(manifest_file)
+            self.assertEqual(updated_manifest[q1], fp1)
+            self.assertEqual(updated_manifest[q2].etag, '"q2-new:0"')
+            self.assertNotEqual(
+                updated_manifest[q2].hogar_txt_sha256, fp2.hogar_txt_sha256
+            )
+
+            with zipfile.ZipFile(hogar_zip, "r") as zf:
+                merged_hogar = pl.read_csv(io.BytesIO(zf.read("hogar_data.csv")))
+            self.assertEqual(merged_hogar["CODUSU"].to_list(), ["H1", "H2_FIXED"])
+            self.assertEqual(merged_hogar["ITF"].to_list(), [100, 999])
+
+    def test_format_step_summary_renders_revision_only_table(self):
+        last_known = Quarter.parse("26-2T")
+        q_rev = Quarter.parse("24-2T")
+        discovery = DiscoveryResult(
+            discovered={},
+            catalog_succeeded=True,
+            catalog_count=41,
+            catalog_latest=last_known,
+            probed_quarters=[Quarter.parse("26-3T")],
+        )
+        fp = QuarterFingerprint(
+            url=q_rev.indec_url(),
+            zip_sha256="a",
+            hogar_txt_sha256="b",
+            individual_txt_sha256="c",
+        )
+        revisions = RevisionCheckResult(
+            checked_count=41,
+            unchanged_count=40,
+            revised={
+                q_rev: RevisedQuarter(
+                    quarter=q_rev,
+                    url=q_rev.indec_url(),
+                    reasons=("Last-Modified changed", "hogar .txt SHA-256 changed"),
+                    previous=fp,
+                    current=fp,
+                )
+            },
+        )
+        md = format_step_summary(last_known, discovery, revisions=revisions)
+        self.assertIn("Found 1 revised quarter(s)", md)
+        self.assertIn("Upstream Revisions Detected", md)
+        self.assertIn("`24-2T`", md)
+        self.assertIn("41 tracked quarter(s) checked, 1 revised", md)
 
 
 if __name__ == "__main__":

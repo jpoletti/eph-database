@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 import re
 from typing import Literal
@@ -134,6 +135,7 @@ class DiscoveryResult:
     catalog_count: int = 0
     catalog_latest: Quarter | None = None
     probed_quarters: list[Quarter] = field(default_factory=list)
+    catalog: dict[Quarter, str] = field(default_factory=dict)
 
     @property
     def urls(self) -> dict[Quarter, str]:
@@ -142,11 +144,79 @@ class DiscoveryResult:
 
 
 @dataclass(frozen=True)
+class QuarterFingerprint:
+    """Upstream metadata and content hashes recorded for an ingested quarter."""
+
+    url: str
+    zip_sha256: str
+    hogar_txt_sha256: str
+    individual_txt_sha256: str
+    etag: str | None = None
+    last_modified: str | None = None
+    content_length: int | None = None
+
+    def to_dict(self) -> dict[str, str | int | None]:
+        """Serialize to a JSON-friendly dictionary."""
+        return {
+            "url": self.url,
+            "etag": self.etag,
+            "last_modified": self.last_modified,
+            "content_length": self.content_length,
+            "zip_sha256": self.zip_sha256,
+            "hogar_txt_sha256": self.hogar_txt_sha256,
+            "individual_txt_sha256": self.individual_txt_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> QuarterFingerprint:
+        """Deserialize a ``QuarterFingerprint`` from a manifest JSON entry."""
+        raw_len = data.get("content_length")
+        content_length = int(raw_len) if raw_len is not None else None
+        etag = data.get("etag")
+        last_modified = data.get("last_modified")
+        return cls(
+            url=str(data["url"]),
+            etag=str(etag) if etag is not None else None,
+            last_modified=str(last_modified) if last_modified is not None else None,
+            content_length=content_length,
+            zip_sha256=str(data["zip_sha256"]),
+            hogar_txt_sha256=str(data["hogar_txt_sha256"]),
+            individual_txt_sha256=str(data["individual_txt_sha256"]),
+        )
+
+
+@dataclass(frozen=True)
+class RevisedQuarter:
+    """A previously ingested quarter whose upstream INDEC data changed."""
+
+    quarter: Quarter
+    url: str
+    reasons: tuple[str, ...]
+    previous: QuarterFingerprint
+    current: QuarterFingerprint
+
+
+@dataclass
+class RevisionCheckResult:
+    """Outcome of checking tracked quarters in the manifest for INDEC revisions."""
+
+    checked_count: int = 0
+    unchanged_count: int = 0
+    metadata_refreshed: dict[Quarter, QuarterFingerprint] = field(
+        default_factory=dict
+    )
+    revised: dict[Quarter, RevisedQuarter] = field(default_factory=dict)
+    downloaded_zips: dict[Quarter, BytesIO] = field(default_factory=dict)
+    failed_checks: dict[Quarter, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Configuration for a pipeline run."""
 
     repo: str = "jpoletti/eph-database"
     state_file: Path = Path("last_known_quarter.txt")
+    manifest_file: Path = Path("quarters_manifest.json")
     lookahead_quarters: int = 4
     hogar_zip: Path = Path("hogar_data.zip")
     hogar_csv: str = "hogar_data.csv"

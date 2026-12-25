@@ -29,12 +29,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python main.py
 
-      - name: Commit and push last known quarter
+      - name: Commit and push updated state
         if: success()
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git diff --quiet && git diff --staged --quiet || \
-            (git add last_known_quarter.txt && \
-             git commit -m "Update last known quarter to $(cat last_known_quarter.txt)" && \
+          git add last_known_quarter.txt quarters_manifest.json
+          git diff --cached --quiet || \
+            (git commit -m "Update EPH state (latest: $(cat last_known_quarter.txt))" && \
              git push)

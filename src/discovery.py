@@ -594,6 +594,7 @@ def discover_new_quarters(
         catalog_count=len(catalog),
         catalog_latest=max(catalog) if catalog else None,
         probed_quarters=probed_quarters,
+        catalog=catalog,
     )
 
 

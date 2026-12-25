@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 import io
 import logging
 import os
@@ -9,27 +10,74 @@ from pathlib import Path
 
 import requests
 
-from src.models import DiscoveredQuarter, QualityReport, Quarter
+from src.models import (
+    DiscoveredQuarter,
+    QualityReport,
+    Quarter,
+    RevisedQuarter,
+)
 
 logger = logging.getLogger(__name__)
 
 GITHUB_API_URL = "https://api.github.com"
 
 
+def build_release_tag(
+    latest_quarter: Quarter,
+    *,
+    has_new_quarters: bool,
+    revised_quarters: list[Quarter] | None = None,
+    as_of: date | None = None,
+) -> str:
+    """Build the GitHub Release tag name for an update or revision release.
+
+    When new quarters are added, uses ``latest_quarter.code`` (e.g. ``'26-3T'``).
+    When only previously ingested quarters were revised by INDEC, appends the
+    UTC date suffix (e.g. ``'26-2T-20261225'``) so earlier release tags remain
+    immutable while ``releases/latest`` advances to the corrected data.
+    """
+    if has_new_quarters or not revised_quarters:
+        return latest_quarter.code
+    stamp = (as_of or datetime.now(timezone.utc).date()).strftime("%Y%m%d")
+    return f"{latest_quarter.code}-{stamp}"
+
+
 def build_release_notes(
     new_quarters: list[Quarter],
     reports: list[QualityReport] | None = None,
     discovered: dict[Quarter, DiscoveredQuarter] | None = None,
+    revised: dict[Quarter, RevisedQuarter] | None = None,
+    latest_quarter: Quarter | None = None,
 ) -> str:
-    """Format human-readable GitHub Release notes for an update."""
-    latest = new_quarters[-1].code
-    added = ", ".join(q.code for q in new_quarters)
-    lines = [
-        f"EPH data updated through **{latest}**.",
-        "",
-        f"Newly added quarter(s): {added}.",
-    ]
-    if discovered:
+    """Format human-readable GitHub Release notes for an update or revision."""
+    revised_map = revised or {}
+    if latest_quarter is not None:
+        latest = latest_quarter.code
+    elif new_quarters:
+        latest = new_quarters[-1].code
+    elif revised_map:
+        latest = max(revised_map).code
+    else:
+        raise ValueError(
+            "At least one of new_quarters, revised, or latest_quarter must be provided."
+        )
+
+    lines = [f"EPH data updated through **{latest}**."]
+
+    if new_quarters:
+        added = ", ".join(q.code for q in new_quarters)
+        lines.extend(["", f"Newly added quarter(s): {added}."])
+
+    if revised_map:
+        revised_codes = ", ".join(q.code for q in sorted(revised_map))
+        lines.extend(
+            [
+                "",
+                f"Revised quarter(s) (upstream INDEC corrections): {revised_codes}.",
+            ]
+        )
+
+    if discovered and new_quarters:
         source_lines = [
             f"- `{quarter.code}`: {discovered[quarter].layer_label} — `{discovered[quarter].url}`"
             for quarter in new_quarters
@@ -39,6 +87,15 @@ def build_release_notes(
             lines.append("")
             lines.append("### Discovery Sources")
             lines.extend(source_lines)
+
+    if revised_map:
+        lines.append("")
+        lines.append("### Upstream Revisions Replaced")
+        for quarter in sorted(revised_map):
+            rev = revised_map[quarter]
+            reason_text = "; ".join(rev.reasons)
+            lines.append(f"- `{quarter.code}`: {reason_text} — `{rev.url}`")
+
     if reports:
         lines.append("")
         lines.append("### Data Quality Summary")

@@ -24,6 +24,36 @@ _HOGAR_RE = re.compile(r"hogar", re.IGNORECASE)
 _INDIVIDUAL_RE = re.compile(r"individual|personas", re.IGNORECASE)
 
 
+def download_release_zip(
+    filename: str,
+    *,
+    repo: str = "jpoletti/eph-database",
+    session: requests.Session | None = None,
+    timeout: int = 120,
+) -> BytesIO:
+    """Download a single ZIP asset from the latest GitHub Release."""
+    url = f"https://github.com/{repo}/releases/latest/download/{filename}"
+    client = session or requests
+    logger.info("Downloading previous release asset %s", url)
+    response = client.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Failed to download {filename} from release: "
+            f"HTTP {response.status_code}"
+        )
+    return BytesIO(response.content)
+
+
+def extract_release_csv(archive: BytesIO) -> BytesIO:
+    """Extract the CSV file from a single release ZIP into memory."""
+    archive.seek(0)
+    with zipfile.ZipFile(archive) as zf:
+        names = [n for n in zf.namelist() if os.path.basename(n)]
+        if not names:
+            raise ValueError("Release ZIP archive is empty.")
+        return BytesIO(zf.read(names[0]))
+
+
 def download_release_zips(
     repo: str = "jpoletti/eph-database",
     *,
@@ -33,37 +63,20 @@ def download_release_zips(
     timeout: int = 120,
 ) -> tuple[BytesIO, BytesIO]:
     """Download the hogar and individual ZIPs from the latest GitHub Release."""
-    base_url = f"https://github.com/{repo}/releases/latest/download"
-    client = session or requests
-    downloaded: dict[str, BytesIO] = {}
-
-    for filename in (hogar_filename, individual_filename):
-        url = f"{base_url}/{filename}"
-        logger.info("Downloading previous release asset %s", url)
-        response = client.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"Failed to download {filename} from release: "
-                f"HTTP {response.status_code}"
-            )
-        downloaded[filename] = BytesIO(response.content)
-
-    return downloaded[hogar_filename], downloaded[individual_filename]
+    hogar_zip = download_release_zip(
+        hogar_filename, repo=repo, session=session, timeout=timeout
+    )
+    ind_zip = download_release_zip(
+        individual_filename, repo=repo, session=session, timeout=timeout
+    )
+    return hogar_zip, ind_zip
 
 
 def extract_release_csvs(
     hogar_zip: BytesIO, individual_zip: BytesIO
 ) -> tuple[BytesIO, BytesIO]:
     """Extract the CSV file from each release ZIP into memory."""
-    extracted: list[BytesIO] = []
-    for archive in (hogar_zip, individual_zip):
-        archive.seek(0)
-        with zipfile.ZipFile(archive) as zf:
-            names = [n for n in zf.namelist() if os.path.basename(n)]
-            if not names:
-                raise ValueError("Release ZIP archive is empty.")
-            extracted.append(BytesIO(zf.read(names[0])))
-    return extracted[0], extracted[1]
+    return extract_release_csv(hogar_zip), extract_release_csv(individual_zip)
 
 
 def download_new_zips(

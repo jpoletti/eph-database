@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import io
 import logging
 from pathlib import Path
@@ -9,6 +10,7 @@ import zipfile
 
 import polars as pl
 
+from src.models import Quarter
 from src.quality import normalize_column_name, read_eph_table
 
 logger = logging.getLogger(__name__)
@@ -106,14 +108,46 @@ def align_and_concat(
     return pl.concat([old_df, new_df], how="vertical")
 
 
+def drop_quarters(
+    df: pl.DataFrame, quarters: Iterable[Quarter]
+) -> pl.DataFrame:
+    """Remove all rows matching any ``(ANO4, TRIMESTRE)`` in ``quarters``."""
+    target_quarters = sorted(set(quarters))
+    if not target_quarters:
+        return df
+
+    missing_keys = [
+        col for col in ("ANO4", "TRIMESTRE") if col not in df.columns
+    ]
+    if missing_keys:
+        raise ValueError(
+            f"Cannot replace quarters without columns {missing_keys}."
+        )
+
+    mask = pl.lit(False)
+    for q in target_quarters:
+        mask = mask | ((pl.col("ANO4") == q.year) & (pl.col("TRIMESTRE") == q.quarter))
+
+    before = df.height
+    filtered = df.filter(~mask)
+    removed = before - filtered.height
+    logger.info(
+        "Dropped %d existing row(s) for revised quarter(s): %s",
+        removed,
+        ", ".join(q.code for q in target_quarters),
+    )
+    return filtered
+
+
 def merge_dataset(
     old_csv,
     new_dfs: list[pl.DataFrame],
     *,
     schema: dict[str, pl.DataType] | None = None,
     strict_columns: bool = True,
+    replace_quarters: Iterable[Quarter] | None = None,
 ) -> pl.DataFrame:
-    """Read the existing release CSV and merge already-validated new DataFrames."""
+    """Read the existing release CSV, optionally drop revised quarters, and merge."""
     effective_schema = schema or {}
     merged = read_eph_table(
         old_csv,
@@ -123,8 +157,16 @@ def merge_dataset(
         source_name="release_csv",
         strict_columns=strict_columns,
     )
+    to_replace = sorted(set(replace_quarters)) if replace_quarters else []
+    if to_replace:
+        merged = drop_quarters(merged, to_replace)
+
     for new_df in new_dfs:
         merged = align_and_concat(merged, new_df, schema=effective_schema)
+
+    if to_replace and "ANO4" in merged.columns and "TRIMESTRE" in merged.columns:
+        merged = merged.sort(["ANO4", "TRIMESTRE"], maintain_order=True)
+
     return merged
 
 
