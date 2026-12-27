@@ -4,3 +4,7 @@ data
 __pycache__
 hogar_data.zip
 individual_data.zip
+hogar_data.parquet
+individual_data.parquet
+SHA256SUMS.txt
+metadata.json

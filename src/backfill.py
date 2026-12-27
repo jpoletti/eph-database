@@ -11,16 +11,14 @@ import requests
 
 from src.discovery import fetch_indec_catalog_urls
 from src.download import DatasetName, _find_dataset_member, iter_dataset_txts
-from src.merge import align_and_concat
+from src.merge import align_and_concat, sort_eph_dataframe
 from src.models import QualityReport, Quarter
 from src.quality import read_and_validate_eph_table, read_eph_table
 
 logger = logging.getLogger(__name__)
 
-
 def _coerce_quarter(value: Quarter | str) -> Quarter:
     return value if isinstance(value, Quarter) else Quarter.parse(value)
-
 
 def build_quarter_urls(
     last_quarter: Quarter | str,
@@ -35,7 +33,6 @@ def build_quarter_urls(
     quarters = start.range_to(end)
     catalog = fetch_indec_catalog_urls(session=session) if use_catalog else {}
     return {q: catalog.get(q, q.indec_url()) for q in quarters}
-
 
 def validate_zip_archives(
     zip_files: dict[Quarter, BytesIO],
@@ -91,7 +88,6 @@ def validate_zip_archives(
             logger.error("ZIP validation error: %s", err)
 
     return errors
-
 
 def build_dataset_from_zips(
     zip_files: dict[Quarter, BytesIO],
@@ -159,4 +155,4 @@ def build_dataset_from_zips(
         del current_df
 
     assert final_df is not None
-    return final_df, reports
+    return sort_eph_dataframe(final_df), reports

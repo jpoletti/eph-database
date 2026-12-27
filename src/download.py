@@ -22,16 +22,17 @@ DatasetName = Literal["hogar", "individual"]
 
 _HOGAR_RE = re.compile(r"hogar", re.IGNORECASE)
 _INDIVIDUAL_RE = re.compile(r"individual|personas", re.IGNORECASE)
+_PARQUET_MAGIC = b"PAR1"
 
 
-def download_release_zip(
+def download_release_asset(
     filename: str,
     *,
     repo: str = "jpoletti/eph-database",
     session: requests.Session | None = None,
     timeout: int = 120,
 ) -> BytesIO:
-    """Download a single ZIP asset from the latest GitHub Release."""
+    """Download a single asset from the latest GitHub Release."""
     url = f"https://github.com/{repo}/releases/latest/download/{filename}"
     client = session or requests
     logger.info("Downloading previous release asset %s", url)
@@ -44,6 +45,46 @@ def download_release_zip(
     return BytesIO(response.content)
 
 
+def download_release_parquet(
+    filename: str,
+    *,
+    repo: str = "jpoletti/eph-database",
+    session: requests.Session | None = None,
+    timeout: int = 120,
+) -> BytesIO:
+    """Download a Parquet asset from the latest GitHub Release and verify magic bytes."""
+    buf = download_release_asset(
+        filename, repo=repo, session=session, timeout=timeout
+    )
+    view = buf.getbuffer()
+    try:
+        is_valid = (
+            view.nbytes >= 8
+            and view[:4].tobytes() == _PARQUET_MAGIC
+            and view[-4:].tobytes() == _PARQUET_MAGIC
+        )
+    finally:
+        view.release()
+    if not is_valid:
+        raise ValueError(
+            f"Downloaded release asset '{filename}' is not a valid Parquet file."
+        )
+    buf.seek(0)
+    return buf
+
+
+def download_release_zip(
+    filename: str,
+    *,
+    repo: str = "jpoletti/eph-database",
+    session: requests.Session | None = None,
+    timeout: int = 120,
+) -> BytesIO:
+    """Download a single ZIP asset from the latest GitHub Release."""
+    return download_release_asset(
+        filename, repo=repo, session=session, timeout=timeout
+    )
+
 def extract_release_csv(archive: BytesIO) -> BytesIO:
     """Extract the CSV file from a single release ZIP into memory."""
     archive.seek(0)
@@ -52,7 +93,6 @@ def extract_release_csv(archive: BytesIO) -> BytesIO:
         if not names:
             raise ValueError("Release ZIP archive is empty.")
         return BytesIO(zf.read(names[0]))
-
 
 def download_release_zips(
     repo: str = "jpoletti/eph-database",
@@ -71,13 +111,11 @@ def download_release_zips(
     )
     return hogar_zip, ind_zip
 
-
 def extract_release_csvs(
     hogar_zip: BytesIO, individual_zip: BytesIO
 ) -> tuple[BytesIO, BytesIO]:
     """Extract the CSV file from each release ZIP into memory."""
     return extract_release_csv(hogar_zip), extract_release_csv(individual_zip)
-
 
 def download_new_zips(
     quarter_urls: dict[Quarter, str],
@@ -116,7 +154,6 @@ def download_new_zips(
 
     return zip_files
 
-
 def _find_dataset_member(
     zf: zipfile.ZipFile, dataset: DatasetName
 ) -> str | None:
@@ -137,7 +174,6 @@ def _find_dataset_member(
             if dataset == "individual":
                 matched = member
     return matched
-
 
 def extract_txt_from_zip(
     archive: BytesIO,
@@ -163,7 +199,6 @@ def extract_txt_from_zip(
     finally:
         archive.seek(0)
 
-
 def iter_dataset_txts(
     zip_files: dict[Quarter, BytesIO],
     dataset: DatasetName,
@@ -171,7 +206,6 @@ def iter_dataset_txts(
     """Yield ``(quarter, txt_buffer)`` one quarter at a time from in-memory ZIPs."""
     for quarter, archive in zip_files.items():
         yield quarter, extract_txt_from_zip(archive, dataset, quarter=quarter)
-
 
 def extract_new_zips(
     zip_files: dict[Quarter, BytesIO],

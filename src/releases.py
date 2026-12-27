@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import hashlib
 import io
+import json
 import logging
 import os
 from pathlib import Path
@@ -11,15 +13,182 @@ from pathlib import Path
 import requests
 
 from src.models import (
+    DatasetSummary,
     DiscoveredQuarter,
     QualityReport,
     Quarter,
+    QuarterFingerprint,
     RevisedQuarter,
 )
 
 logger = logging.getLogger(__name__)
 
 GITHUB_API_URL = "https://api.github.com"
+
+_ASSET_CONTENT_TYPES: dict[str, str] = {
+    ".zip": "application/zip",
+    ".parquet": "application/vnd.apache.parquet",
+    ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+def guess_asset_content_type(asset_name: str) -> str:
+    """Return an appropriate HTTP Content-Type header for a release asset."""
+    suffix = Path(asset_name).suffix.lower()
+    return _ASSET_CONTENT_TYPES.get(suffix, "application/octet-stream")
+
+
+def compute_asset_info(
+    source: str | Path | bytes | bytearray | io.BytesIO,
+    name: str | None = None,
+) -> dict[str, object]:
+    """Compute ``{name, size_bytes, sha256}`` for a local file or in-memory buffer."""
+    hasher = hashlib.sha256()
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        asset_name = name or path.name
+        size_bytes = 0
+        with path.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                hasher.update(chunk)
+                size_bytes += len(chunk)
+        return {
+            "name": asset_name,
+            "size_bytes": size_bytes,
+            "sha256": hasher.hexdigest(),
+        }
+
+    if not name:
+        raise ValueError("name is required when hashing an in-memory buffer.")
+
+    if isinstance(source, io.BytesIO):
+        view = source.getbuffer()
+        try:
+            hasher.update(view)
+            size_bytes = view.nbytes
+        finally:
+            view.release()
+    elif isinstance(source, (bytes, bytearray)):
+        hasher.update(source)
+        size_bytes = len(source)
+    else:
+        raise TypeError(
+            f"Unsupported asset source type {type(source).__name__}."
+        )
+
+    return {
+        "name": name,
+        "size_bytes": size_bytes,
+        "sha256": hasher.hexdigest(),
+    }
+
+
+def build_sha256sums(asset_infos: list[dict[str, object]]) -> str:
+    """Format standard ``sha256sum`` output for release data assets."""
+    ordered = sorted(asset_infos, key=lambda item: str(item["name"]))
+    return "".join(f"{item['sha256']}  {item['name']}\n" for item in ordered)
+
+
+def write_sha256sums(
+    asset_paths: list[str | Path],
+    output_path: str | Path = "SHA256SUMS.txt",
+) -> tuple[Path, list[dict[str, object]]]:
+    """Hash ``asset_paths``, write ``SHA256SUMS.txt``, and return ``(path, infos)``."""
+    infos = [compute_asset_info(Path(p)) for p in asset_paths]
+    infos.sort(key=lambda item: str(item["name"]))
+    target = Path(output_path)
+    target.write_text(build_sha256sums(infos), encoding="utf-8")
+    logger.info("Wrote checksums for %d asset(s) to %s", len(infos), target)
+    return target, infos
+
+
+def build_release_metadata(
+    *,
+    repo: str,
+    tag: str,
+    latest_quarter: Quarter,
+    datasets: dict[str, DatasetSummary],
+    assets: list[dict[str, object]],
+    new_quarters: list[Quarter] | None = None,
+    revised_quarters: list[Quarter] | None = None,
+    manifest: dict[Quarter, QuarterFingerprint] | None = None,
+    generated_at: datetime | None = None,
+    is_rebuild: bool = False,
+) -> dict[str, object]:
+    """Build a structured, JSON-serializable metadata payload for a release."""
+    timestamp = (generated_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    added = sorted(set(new_quarters or []))
+    revised = sorted(set(revised_quarters or []))
+
+    if is_rebuild:
+        release_type = "rebuild"
+    elif revised and not added:
+        release_type = "revision"
+    else:
+        release_type = "update"
+
+    covered_quarters: set[Quarter] = set()
+    for summary in datasets.values():
+        for code in summary.quarters:
+            covered_quarters.add(Quarter.parse(code))
+    ordered_covered = [q.code for q in sorted(covered_quarters)]
+
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "repo": repo,
+        "release_tag": tag,
+        "release_type": release_type,
+        "generated_at_utc": timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "latest_quarter": latest_quarter.code,
+        "quarters_covered": ordered_covered,
+        "quarters_count": len(ordered_covered),
+        "newly_added_quarters": [q.code for q in added],
+        "revised_quarters": [q.code for q in revised],
+        "assets": sorted(assets, key=lambda item: str(item["name"])),
+        "datasets": {
+            name: summary.to_dict() for name, summary in sorted(datasets.items())
+        },
+    }
+    if manifest:
+        payload["indec_sources"] = {
+            q.code: fp.to_dict() for q, fp in sorted(manifest.items())
+        }
+    return payload
+
+
+def serialize_release_metadata(metadata: dict[str, object]) -> bytes:
+    """Serialize release metadata dict to UTF-8 JSON bytes with a trailing newline."""
+    return (json.dumps(metadata, indent=2, sort_keys=False) + "\n").encode("utf-8")
+
+
+def write_release_metadata(
+    metadata: dict[str, object],
+    output_path: str | Path = "metadata.json",
+) -> Path:
+    """Write ``metadata.json`` to disk."""
+    target = Path(output_path)
+    target.write_bytes(serialize_release_metadata(metadata))
+    logger.info("Wrote release metadata to %s", target)
+    return target
+
+
+def build_rebuild_release_tag(
+    latest_quarter: Quarter,
+    *,
+    as_of: date | None = None,
+    tag_override: str | None = None,
+) -> str:
+    """Build the GitHub Release tag name for a full database rebuild.
+
+    Uses ``tag_override`` when explicitly provided, otherwise appends a UTC
+    date suffix (e.g. ``'26-2T-20261225'``) so full rebuilds never collide
+    with an existing quarter tag while still advancing ``releases/latest``.
+    """
+    if tag_override:
+        return tag_override.strip()
+    stamp = (as_of or datetime.now(timezone.utc).date()).strftime("%Y%m%d")
+    return f"{latest_quarter.code}-{stamp}"
 
 
 def build_release_tag(
@@ -42,12 +211,31 @@ def build_release_tag(
     return f"{latest_quarter.code}-{stamp}"
 
 
+def _format_assets_section(assets: list[dict[str, object]]) -> list[str]:
+    """Format a Markdown table summarizing uploaded release data assets."""
+    lines = [
+        "",
+        "### Release Assets",
+        "",
+        "| Asset | Size | SHA-256 |",
+        "| --- | ---: | --- |",
+    ]
+    for item in sorted(assets, key=lambda entry: str(entry["name"])):
+        size_mb = int(item["size_bytes"]) / (1024 * 1024)
+        sha_short = str(item["sha256"])[:12]
+        lines.append(f"| `{item['name']}` | {size_mb:.2f} MB | `{sha_short}...` |")
+    lines.append("")
+    lines.append("Full checksums and schema metadata are attached in `SHA256SUMS.txt` and `metadata.json`.")
+    return lines
+
+
 def build_release_notes(
     new_quarters: list[Quarter],
     reports: list[QualityReport] | None = None,
     discovered: dict[Quarter, DiscoveredQuarter] | None = None,
     revised: dict[Quarter, RevisedQuarter] | None = None,
     latest_quarter: Quarter | None = None,
+    assets: list[dict[str, object]] | None = None,
 ) -> str:
     """Format human-readable GitHub Release notes for an update or revision."""
     revised_map = revised or {}
@@ -96,6 +284,9 @@ def build_release_notes(
             reason_text = "; ".join(rev.reasons)
             lines.append(f"- `{quarter.code}`: {reason_text} — `{rev.url}`")
 
+    if assets:
+        lines.extend(_format_assets_section(assets))
+
     if reports:
         lines.append("")
         lines.append("### Data Quality Summary")
@@ -109,6 +300,7 @@ def build_release_notes(
 def build_initial_release_notes(
     quarters: list[Quarter],
     reports: list[QualityReport] | None = None,
+    assets: list[dict[str, object]] | None = None,
 ) -> str:
     """Format human-readable GitHub Release notes for an initial full backfill."""
     if not quarters:
@@ -119,6 +311,8 @@ def build_initial_release_notes(
         f"Initial EPH database release covering **{first}** through "
         f"**{latest}** ({len(quarters)} quarters).",
     ]
+    if assets:
+        lines.extend(_format_assets_section(assets))
     if reports:
         passed = sum(1 for r in reports if r.passed)
         failed = len(reports) - passed
@@ -292,7 +486,7 @@ def publish_release(
         logger.info("Uploading release asset %s", asset_path.name)
         upload_headers = {
             **api_headers,
-            "Content-Type": "application/zip",
+            "Content-Type": guess_asset_content_type(asset_path.name),
         }
         with asset_path.open("rb") as fh:
             upload_resp = client.post(
@@ -313,7 +507,7 @@ def publish_release(
         logger.info("Uploading in-memory release asset %s", asset_name)
         upload_headers = {
             **api_headers,
-            "Content-Type": "application/zip",
+            "Content-Type": guess_asset_content_type(asset_name),
         }
         if isinstance(buf, io.BytesIO):
             buf.seek(0)

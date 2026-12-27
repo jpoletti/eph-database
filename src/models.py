@@ -211,6 +211,38 @@ class RevisionCheckResult:
 
 
 @dataclass(frozen=True)
+class ParquetFallbackEvent:
+    """Recorded when fetching/reading a previous release's Parquet asset fails."""
+
+    dataset: str
+    asset_name: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class DatasetSummary:
+    """Machine-readable metadata summary for a single merged EPH dataset."""
+
+    dataset: str
+    row_count: int
+    column_count: int
+    quarters: tuple[str, ...]
+    rows_per_quarter: dict[str, int]
+    schema: dict[str, str]
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to a JSON-friendly dictionary."""
+        return {
+            "dataset": self.dataset,
+            "row_count": self.row_count,
+            "column_count": self.column_count,
+            "quarters": list(self.quarters),
+            "rows_per_quarter": dict(self.rows_per_quarter),
+            "schema": dict(self.schema),
+        }
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Configuration for a pipeline run."""
 
@@ -220,8 +252,12 @@ class PipelineConfig:
     lookahead_quarters: int = 4
     hogar_zip: Path = Path("hogar_data.zip")
     hogar_csv: str = "hogar_data.csv"
+    hogar_parquet: Path = Path("hogar_data.parquet")
     individual_zip: Path = Path("individual_data.zip")
     individual_csv: str = "individual_data.csv"
+    individual_parquet: Path = Path("individual_data.parquet")
+    checksums_file: Path = Path("SHA256SUMS.txt")
+    metadata_file: Path = Path("metadata.json")
 
 
 @dataclass

@@ -1,5 +1,7 @@
-from datetime import date
+from contextlib import redirect_stdout
+from datetime import date, datetime, timezone
 import io
+import json
 import logging
 import os
 import tempfile
@@ -11,7 +13,12 @@ import zipfile
 import polars as pl
 import requests
 
-from main import format_step_summary, run_pipeline, write_github_step_summary
+from main import (
+    format_step_summary,
+    run_pipeline,
+    run_rebuild,
+    write_github_step_summary,
+)
 from src.backfill import (
     build_dataset_from_zips,
     build_quarter_urls,
@@ -28,6 +35,7 @@ from src.discovery import (
 )
 from src.download import (
     download_new_zips,
+    download_release_parquet,
     extract_new_zips,
     extract_txt_from_zip,
     iter_dataset_txts,
@@ -39,12 +47,19 @@ from src.manifest import (
     read_manifest,
     write_manifest,
 )
-from src.merge import dataframe_to_zip_bytes, drop_quarters, merge_dataset
+from src.merge import (
+    dataframe_to_parquet_bytes,
+    dataframe_to_zip_bytes,
+    drop_quarters,
+    merge_dataset,
+    summarize_dataset,
+)
 from src.models import (
     INDEC_BASES_PARTIAL_URL,
     INDEC_BASES_SHELL_URL,
     DiscoveredQuarter,
     DiscoveryResult,
+    ParquetFallbackEvent,
     PipelineConfig,
     QualityReport,
     Quarter,
@@ -54,9 +69,14 @@ from src.models import (
 )
 from src.releases import (
     build_initial_release_notes,
+    build_rebuild_release_tag,
+    build_release_metadata,
     build_release_notes,
     build_release_tag,
+    build_sha256sums,
+    guess_asset_content_type,
     publish_release,
+    write_sha256sums,
 )
 from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
 
@@ -1291,6 +1311,10 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
             manifest_file = tmp / "quarters_manifest.json"
             hogar_zip = tmp / "hogar_data.zip"
             ind_zip = tmp / "individual_data.zip"
+            hogar_parquet = tmp / "hogar_data.parquet"
+            ind_parquet = tmp / "individual_data.parquet"
+            checksums_file = tmp / "SHA256SUMS.txt"
+            metadata_file = tmp / "metadata.json"
 
             state_file.write_text("24-2T", encoding="utf-8")
             write_manifest({q1: fp1, q2: fp2}, manifest_file)
@@ -1299,7 +1323,11 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
                 state_file=state_file,
                 manifest_file=manifest_file,
                 hogar_zip=hogar_zip,
+                hogar_parquet=hogar_parquet,
                 individual_zip=ind_zip,
+                individual_parquet=ind_parquet,
+                checksums_file=checksums_file,
+                metadata_file=metadata_file,
                 lookahead_quarters=1,
             )
 
@@ -1325,6 +1353,16 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
                 merged_hogar = pl.read_csv(io.BytesIO(zf.read("hogar_data.csv")))
             self.assertEqual(merged_hogar["CODUSU"].to_list(), ["H1", "H2_FIXED"])
             self.assertEqual(merged_hogar["ITF"].to_list(), [100, 999])
+
+            merged_hogar_pq = pl.read_parquet(hogar_parquet)
+            self.assertEqual(merged_hogar_pq["CODUSU"].to_list(), ["H1", "H2_FIXED"])
+            self.assertEqual(merged_hogar_pq["ITF"].to_list(), [100, 999])
+            self.assertTrue(checksums_file.is_file())
+            self.assertTrue(metadata_file.is_file())
+            meta = json.loads(metadata_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["release_type"], "revision")
+            self.assertEqual(meta["revised_quarters"], ["24-2T"])
+            self.assertEqual(meta["datasets"]["hogar"]["row_count"], 2)
 
     def test_format_step_summary_renders_revision_only_table(self):
         last_known = Quarter.parse("26-2T")
@@ -1360,6 +1398,511 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
         self.assertIn("Upstream Revisions Detected", md)
         self.assertIn("`24-2T`", md)
         self.assertIn("41 tracked quarter(s) checked, 1 revised", md)
+
+
+class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
+    def test_download_release_parquet_validates_status_and_magic_bytes(self):
+        session = MagicMock()
+        session.get.return_value = _make_response(404)
+        with self.assertRaises(RuntimeError):
+            download_release_parquet("hogar_data.parquet", session=session)
+
+        session.get.return_value = _make_response(
+            200, content=b"<html>Not Found</html>"
+        )
+        with self.assertRaises(ValueError):
+            download_release_parquet("hogar_data.parquet", session=session)
+
+        df = pl.DataFrame({"CODUSU": ["H1"], "ANO4": pl.Series([2025], dtype=pl.Int16)})
+        pq_bytes = dataframe_to_parquet_bytes(df).getvalue()
+        session.get.return_value = _make_response(200, content=pq_bytes)
+        buf = download_release_parquet("hogar_data.parquet", session=session)
+        self.assertEqual(buf.getvalue(), pq_bytes)
+
+    def test_guess_content_type_and_publish_release_headers(self):
+        self.assertEqual(
+            guess_asset_content_type("hogar_data.parquet"),
+            "application/vnd.apache.parquet",
+        )
+        self.assertEqual(guess_asset_content_type("hogar_data.zip"), "application/zip")
+        self.assertEqual(guess_asset_content_type("metadata.json"), "application/json")
+        self.assertEqual(
+            guess_asset_content_type("SHA256SUMS.txt"), "text/plain; charset=utf-8"
+        )
+
+        captured_types: dict[str, str] = {}
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 77,
+                        "tag_name": "26-2T-20261225",
+                        "draft": False,
+                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/26-2T-20261225",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/77/assets{?name,label}",
+                    },
+                )
+            captured_types[kwargs["params"]["name"]] = kwargs["headers"]["Content-Type"]
+            return _make_response(201, json_data={"name": kwargs["params"]["name"]})
+
+        session = MagicMock()
+        session.post.side_effect = fake_post
+
+        publish_release(
+            repo="jpoletti/eph-database",
+            tag="26-2T-20261225",
+            asset_buffers={
+                "hogar_data.parquet": b"PAR1dataPAR1",
+                "hogar_data.zip": b"PK\x05\x06",
+                "SHA256SUMS.txt": b"abc  hogar_data.parquet\n",
+                "metadata.json": b"{}\n",
+            },
+            token="test-token",
+            session=session,
+        )
+        self.assertEqual(
+            captured_types,
+            {
+                "hogar_data.parquet": "application/vnd.apache.parquet",
+                "hogar_data.zip": "application/zip",
+                "SHA256SUMS.txt": "text/plain; charset=utf-8",
+                "metadata.json": "application/json",
+            },
+        )
+
+    def test_summarize_dataset_checksums_and_metadata_builders(self):
+        df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2", "H3"],
+                "ANO4": pl.Series([2024, 2024, 2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4, 4, 1], dtype=pl.Int8),
+                "DECIFR": ["04", "00", "10"],
+            }
+        )
+        summary = summarize_dataset(df, dataset="hogar")
+        self.assertEqual(summary.row_count, 3)
+        self.assertEqual(summary.column_count, 4)
+        self.assertEqual(summary.quarters, ("24-4T", "25-1T"))
+        self.assertEqual(summary.rows_per_quarter, {"24-4T": 2, "25-1T": 1})
+        self.assertEqual(summary.schema["DECIFR"], "String")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            f1 = tmp / "hogar_data.parquet"
+            f2 = tmp / "hogar_data.zip"
+            f1.write_bytes(b"parquet-content")
+            f2.write_bytes(b"zip-content")
+
+            sums_path, infos = write_sha256sums([f2, f1], tmp / "SHA256SUMS.txt")
+            text = sums_path.read_text(encoding="utf-8")
+            self.assertEqual(text, build_sha256sums(infos))
+            lines = text.strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].endswith("  hogar_data.parquet"))
+            self.assertTrue(lines[1].endswith("  hogar_data.zip"))
+
+            meta = build_release_metadata(
+                repo="jpoletti/eph-database",
+                tag="25-1T",
+                latest_quarter=Quarter.parse("25-1T"),
+                datasets={"hogar": summary},
+                assets=infos,
+                new_quarters=[Quarter.parse("25-1T")],
+                generated_at=datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(meta["schema_version"], 1)
+            self.assertEqual(meta["release_type"], "update")
+            self.assertEqual(meta["generated_at_utc"], "2026-12-25T12:00:00Z")
+            self.assertEqual(meta["quarters_covered"], ["24-4T", "25-1T"])
+            self.assertEqual(meta["newly_added_quarters"], ["25-1T"])
+            self.assertEqual(len(meta["assets"]), 2)
+
+        self.assertEqual(
+            build_rebuild_release_tag(
+                Quarter.parse("26-2T"), as_of=date(2026, 12, 25)
+            ),
+            "26-2T-20261225",
+        )
+        self.assertEqual(
+            build_rebuild_release_tag(
+                Quarter.parse("26-2T"), tag_override="26-2T-parquet"
+            ),
+            "26-2T-parquet",
+        )
+
+    def test_run_pipeline_prefers_parquet_and_skips_legacy_zip_downloads(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+
+        prev_hogar = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "NRO_HOGAR": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1], dtype=pl.Int8),
+                "DECIFR": ["04"],
+                "ITF": pl.Series([100], dtype=pl.Int64),
+            }
+        )
+        prev_ind = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "NRO_HOGAR": pl.Series([1], dtype=pl.Int8),
+                "COMPONENTE": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1], dtype=pl.Int8),
+                "P47T": pl.Series([100], dtype=pl.Int64),
+            }
+        )
+        prev_hogar_pq = dataframe_to_parquet_bytes(prev_hogar).getvalue()
+        prev_ind_pq = dataframe_to_parquet_bytes(prev_ind).getvalue()
+
+        q2_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;DECIFR;ITF\nH2;1;2024;2;08;250\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH2;1;1;2024;2;250\n",
+        )
+
+        requested_urls: list[str] = []
+        uploaded_assets: list[str] = []
+
+        def fake_head(url, **kwargs):
+            if url == q2.indec_url():
+                return _make_response(200, headers={"Content-Type": "application/zip"})
+            return _make_response(404)
+
+        def fake_get(url, **kwargs):
+            requested_urls.append(url)
+            if url == q2.indec_url():
+                return _make_response(
+                    200, headers={"Content-Type": "application/zip"}, content=q2_zip
+                )
+            if url.endswith("/hogar_data.parquet"):
+                return _make_response(200, content=prev_hogar_pq)
+            if url.endswith("/individual_data.parquet"):
+                return _make_response(200, content=prev_ind_pq)
+            return _make_response(404)
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 101,
+                        "tag_name": kwargs["json"]["tag_name"],
+                        "draft": False,
+                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/24-2T",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/101/assets{?name,label}",
+                    },
+                )
+            uploaded_assets.append(kwargs["params"]["name"])
+            return _make_response(201, json_data={"name": kwargs["params"]["name"]})
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.head.side_effect = fake_head
+        mock_session.get.side_effect = fake_get
+        mock_session.post.side_effect = fake_post
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            manifest_file = tmp / "quarters_manifest.json"
+            summary_file = tmp / "step_summary.md"
+            state_file.write_text(q1.code, encoding="utf-8")
+
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=manifest_file,
+                hogar_zip=tmp / "hogar_data.zip",
+                hogar_parquet=tmp / "hogar_data.parquet",
+                individual_zip=tmp / "individual_data.zip",
+                individual_parquet=tmp / "individual_data.parquet",
+                checksums_file=tmp / "SHA256SUMS.txt",
+                metadata_file=tmp / "metadata.json",
+                lookahead_quarters=1,
+            )
+
+            stdout_buf = io.StringIO()
+            with (
+                patch("main.requests.Session", return_value=mock_session),
+                patch.dict(
+                    os.environ,
+                    {
+                        "GITHUB_TOKEN": "test-token",
+                        "GITHUB_ACTIONS": "true",
+                        "GITHUB_STEP_SUMMARY": str(summary_file),
+                    },
+                ),
+                redirect_stdout(stdout_buf),
+            ):
+                result_q = run_pipeline(cfg, check_revisions=False)
+
+            self.assertEqual(result_q, q2)
+            self.assertFalse(
+                any(u.endswith("/hogar_data.zip") or u.endswith("/individual_data.zip") for u in requested_urls)
+            )
+            self.assertEqual(
+                set(uploaded_assets),
+                {
+                    "hogar_data.parquet",
+                    "hogar_data.zip",
+                    "individual_data.parquet",
+                    "individual_data.zip",
+                    "SHA256SUMS.txt",
+                    "metadata.json",
+                },
+            )
+            self.assertNotIn("Parquet Fallback", stdout_buf.getvalue())
+            summary_md = summary_file.read_text(encoding="utf-8")
+            self.assertNotIn("fell back to legacy CSV ZIP", summary_md)
+            self.assertIn("### Release Assets", summary_md)
+
+            merged_hogar = pl.read_parquet(cfg.hogar_parquet)
+            self.assertEqual(merged_hogar["DECIFR"].to_list(), ["04", "08"])
+
+    def test_run_pipeline_emits_warning_notifications_on_parquet_fallback(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+
+        old_hogar_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "NRO_HOGAR": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1], dtype=pl.Int8),
+                "ITF": pl.Series([100], dtype=pl.Int64),
+            }
+        )
+        old_ind_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "NRO_HOGAR": pl.Series([1], dtype=pl.Int8),
+                "COMPONENTE": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1], dtype=pl.Int8),
+                "P47T": pl.Series([100], dtype=pl.Int64),
+            }
+        )
+        rel_hogar_zip = dataframe_to_zip_bytes(old_hogar_df, "hogar_data.csv").getvalue()
+        rel_ind_zip = dataframe_to_zip_bytes(old_ind_df, "individual_data.csv").getvalue()
+        q2_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;ITF\nH2;1;2024;2;250\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH2;1;1;2024;2;250\n",
+        )
+
+        def fake_head(url, **kwargs):
+            if url == q2.indec_url():
+                return _make_response(200, headers={"Content-Type": "application/zip"})
+            return _make_response(404)
+
+        def fake_get(url, **kwargs):
+            if url == q2.indec_url():
+                return _make_response(
+                    200, headers={"Content-Type": "application/zip"}, content=q2_zip
+                )
+            if url.endswith("/hogar_data.parquet"):
+                return _make_response(404)
+            if url.endswith("/individual_data.parquet"):
+                return _make_response(200, content=b"not-a-parquet")
+            if url.endswith("/hogar_data.zip"):
+                return _make_response(200, content=rel_hogar_zip)
+            if url.endswith("/individual_data.zip"):
+                return _make_response(200, content=rel_ind_zip)
+            return _make_response(404)
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.head.side_effect = fake_head
+        mock_session.get.side_effect = fake_get
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            manifest_file = tmp / "quarters_manifest.json"
+            summary_file = tmp / "step_summary.md"
+            state_file.write_text(q1.code, encoding="utf-8")
+
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=manifest_file,
+                hogar_zip=tmp / "hogar_data.zip",
+                hogar_parquet=tmp / "hogar_data.parquet",
+                individual_zip=tmp / "individual_data.zip",
+                individual_parquet=tmp / "individual_data.parquet",
+                checksums_file=tmp / "SHA256SUMS.txt",
+                metadata_file=tmp / "metadata.json",
+                lookahead_quarters=1,
+            )
+
+            stdout_buf = io.StringIO()
+            with (
+                patch("main.requests.Session", return_value=mock_session),
+                patch.dict(
+                    os.environ,
+                    {
+                        "GITHUB_ACTIONS": "true",
+                        "GITHUB_STEP_SUMMARY": str(summary_file),
+                    },
+                ),
+                self.assertLogs("main", level=logging.WARNING) as log_cm,
+                redirect_stdout(stdout_buf),
+            ):
+                result_q = run_pipeline(
+                    cfg, skip_upload=True, check_revisions=False
+                )
+
+            self.assertEqual(result_q, q2)
+            logs = "\n".join(log_cm.output)
+            self.assertIn("hogar_data.parquet", logs)
+            self.assertIn("individual_data.parquet", logs)
+
+            annotations = stdout_buf.getvalue()
+            self.assertIn("::warning title=Parquet Fallback (hogar)::", annotations)
+            self.assertIn("::warning title=Parquet Fallback (individual)::", annotations)
+
+            summary_md = summary_file.read_text(encoding="utf-8")
+            self.assertIn("fell back to legacy CSV ZIP", summary_md)
+            self.assertIn("`hogar_data.parquet` (hogar)", summary_md)
+            self.assertIn("`individual_data.parquet` (individual)", summary_md)
+
+    def test_format_step_summary_renders_parquet_fallback_warning(self):
+        last_known = Quarter.parse("26-2T")
+        q = Quarter.parse("26-3T")
+        discovery = DiscoveryResult(
+            discovered={
+                q: DiscoveredQuarter(
+                    quarter=q,
+                    url=q.indec_url(),
+                    layer="catalog",
+                )
+            },
+            catalog_succeeded=True,
+            catalog_count=42,
+            catalog_latest=q,
+        )
+        md = format_step_summary(
+            last_known,
+            discovery,
+            parquet_fallbacks=[
+                ParquetFallbackEvent(
+                    dataset="hogar",
+                    asset_name="hogar_data.parquet",
+                    reason="HTTP 404",
+                )
+            ],
+        )
+        self.assertIn("fell back to legacy CSV ZIP", md)
+        self.assertIn("`hogar_data.parquet` (hogar): HTTP 404", md)
+
+    def test_run_rebuild_builds_all_six_assets_and_updates_manifest(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+        z1 = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;DECIFR;ITF\nH1;1;2024;1;04;100\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH1;1;1;2024;1;100\n",
+        )
+        z2 = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;DECIFR;ITF\nH2;1;2024;2;09;200\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH2;1;1;2024;2;200\n",
+        )
+
+        posted_tags: list[str] = []
+        uploaded_assets: list[str] = []
+
+        def fake_get(url, **kwargs):
+            if url == q1.indec_url():
+                return _make_response(
+                    200,
+                    headers={"Content-Type": "application/zip", "ETag": '"q1"'},
+                    content=z1,
+                )
+            if url == q2.indec_url():
+                return _make_response(
+                    200,
+                    headers={"Content-Type": "application/zip", "ETag": '"q2"'},
+                    content=z2,
+                )
+            return _make_response(404)
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                posted_tags.append(kwargs["json"]["tag_name"])
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 500,
+                        "tag_name": kwargs["json"]["tag_name"],
+                        "draft": False,
+                        "html_url": f"https://github.com/jpoletti/eph-database/releases/tag/{kwargs['json']['tag_name']}",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/500/assets{?name,label}",
+                    },
+                )
+            uploaded_assets.append(kwargs["params"]["name"])
+            return _make_response(201, json_data={"name": kwargs["params"]["name"]})
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.get.side_effect = fake_get
+        mock_session.post.side_effect = fake_post
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            manifest_file = tmp / "quarters_manifest.json"
+            state_file.write_text("24-2T", encoding="utf-8")
+
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=manifest_file,
+                hogar_zip=tmp / "hogar_data.zip",
+                hogar_parquet=tmp / "hogar_data.parquet",
+                individual_zip=tmp / "individual_data.zip",
+                individual_parquet=tmp / "individual_data.parquet",
+                checksums_file=tmp / "SHA256SUMS.txt",
+                metadata_file=tmp / "metadata.json",
+            )
+
+            with (
+                patch("main.requests.Session", return_value=mock_session),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            ):
+                end_q = run_rebuild(
+                    cfg,
+                    start_quarter="24-1T",
+                    end_quarter="24-2T",
+                    delay=0.0,
+                )
+
+            self.assertEqual(end_q, q2)
+            self.assertEqual(len(posted_tags), 1)
+            self.assertRegex(posted_tags[0], r"^24-2T-\d{8}$")
+            self.assertEqual(
+                set(uploaded_assets),
+                {
+                    "hogar_data.parquet",
+                    "hogar_data.zip",
+                    "individual_data.parquet",
+                    "individual_data.zip",
+                    "SHA256SUMS.txt",
+                    "metadata.json",
+                },
+            )
+            rebuilt_manifest = read_manifest(manifest_file)
+            self.assertEqual(list(rebuilt_manifest.keys()), [q1, q2])
+
+            hogar_pq = pl.read_parquet(cfg.hogar_parquet)
+            self.assertEqual(hogar_pq["DECIFR"].to_list(), ["04", "09"])
+
+            meta = json.loads(cfg.metadata_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["release_type"], "rebuild")
+            self.assertEqual(meta["quarters_covered"], ["24-1T", "24-2T"])
+            self.assertEqual(len(meta["assets"]), 4)
+            self.assertEqual(set(meta["indec_sources"].keys()), {"24-1T", "24-2T"})
 
 
 if __name__ == "__main__":

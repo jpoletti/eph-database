@@ -144,7 +144,6 @@ def write_last_known_quarter(
     """Persist the latest processed quarter code to ``path``."""
     Path(path).write_text(quarter.code, encoding="utf-8")
 
-
 def candidate_quarters(
     last_known: Quarter, n_quarters: int = 4
 ) -> list[Quarter]:
@@ -154,7 +153,6 @@ def candidate_quarters(
     first = last_known.next(1)
     last = last_known.next(n_quarters)
     return first.range_to(last)
-
 
 def parse_quarter_from_heading(text: str) -> Quarter | None:
     """Extract a ``Quarter`` from an INDEC Spanish heading like ``'Segundo trimestre 2026.'``."""
@@ -167,7 +165,6 @@ def parse_quarter_from_heading(text: str) -> Quarter | None:
     if quarter_num is None:
         return None
     return Quarter(year=year, quarter=quarter_num)
-
 
 def parse_quarter_from_filename(filename_or_url: str) -> Quarter | None:
     """Extract a ``Quarter`` from an INDEC EPH filename or URL.
@@ -202,7 +199,6 @@ def parse_quarter_from_filename(filename_or_url: str) -> Quarter | None:
 
     return None
 
-
 class _VistaCargaParser(HTMLParser):
     """Extract ``value`` from ``<input id="VistaCarga" value="...">``."""
 
@@ -220,7 +216,6 @@ class _VistaCargaParser(HTMLParser):
             value = attr_map.get("value", "").strip()
             if value:
                 self.vista_carga = value
-
 
 class _IndecBasesParser(HTMLParser):
     """Parse anchor links and their preceding EPH quarter headings from INDEC HTML."""
@@ -292,7 +287,6 @@ def _extract_vista_carga(html: str) -> str | None:
     parser.feed(html)
     return parser.vista_carga
 
-
 def _normalize_catalog_url(raw_href: str, base_url: str) -> str:
     joined = urljoin(base_url, raw_href.strip())
     parts = urlsplit(joined)
@@ -300,7 +294,6 @@ def _normalize_catalog_url(raw_href: str, base_url: str) -> str:
     return urlunsplit(
         (parts.scheme, parts.netloc, quoted_path, parts.query, parts.fragment)
     )
-
 
 def parse_indec_catalog_html(
     html: str,
@@ -379,7 +372,6 @@ def parse_indec_catalog_html(
 
     return dict(sorted(catalog.items()))
 
-
 def _fetch_catalog_with_status(
     *,
     session: requests.Session | None = None,
@@ -452,7 +444,6 @@ def _fetch_catalog_with_status(
 
     return {}, False
 
-
 def fetch_indec_catalog_urls(
     *,
     session: requests.Session | None = None,
@@ -473,13 +464,11 @@ def fetch_indec_catalog_urls(
     )
     return catalog
 
-
 def _is_zip_response(response: requests.Response) -> bool:
     if response.status_code != 200:
         return False
     content_type = response.headers.get("Content-Type", "").lower()
     return "zip" in content_type or "octet-stream" in content_type
-
 
 def is_zip_available(
     url: str,
@@ -519,7 +508,6 @@ def is_zip_available(
             return _is_zip_response(response)
     except requests.exceptions.RequestException:
         return False
-
 
 def discover_new_quarters(
     last_known: Quarter,
@@ -596,7 +584,6 @@ def discover_new_quarters(
         probed_quarters=probed_quarters,
         catalog=catalog,
     )
-
 
 def find_new_quarters(
     last_known: Quarter,

@@ -28,7 +28,6 @@ def sha256_bytes(data: bytes | bytearray | memoryview) -> str:
     """Return the lowercase hex SHA-256 digest of ``data``."""
     return hashlib.sha256(data).hexdigest()
 
-
 def _parse_content_length(value: str | None) -> int | None:
     if value is None:
         return None
@@ -37,7 +36,6 @@ def _parse_content_length(value: str | None) -> int | None:
         return parsed if parsed >= 0 else None
     except ValueError:
         return None
-
 
 def _extract_http_validators(
     headers: dict[str, str] | requests.structures.CaseInsensitiveDict[str],
@@ -50,7 +48,6 @@ def _extract_http_validators(
         last_modified.strip() if last_modified else None,
         _parse_content_length(raw_len),
     )
-
 
 def fingerprint_zip(
     archive: BytesIO,
@@ -93,7 +90,6 @@ def fingerprint_zip(
         individual_txt_sha256=ind_hash,
     )
 
-
 def read_manifest(
     path: str | Path = "quarters_manifest.json",
 ) -> dict[Quarter, QuarterFingerprint]:
@@ -115,7 +111,6 @@ def read_manifest(
         parsed[Quarter.parse(code)] = QuarterFingerprint.from_dict(entry)
     return dict(sorted(parsed.items()))
 
-
 def write_manifest(
     manifest: dict[Quarter, QuarterFingerprint],
     path: str | Path = "quarters_manifest.json",
@@ -131,7 +126,6 @@ def write_manifest(
         encoding="utf-8",
     )
     return manifest_path
-
 
 def fetch_zip_with_fingerprint(
     url: str,
@@ -163,7 +157,6 @@ def fetch_zip_with_fingerprint(
         quarter=quarter,
     )
     return archive, fp
-
 
 def _probe_remote_validators(
     url: str,
@@ -231,7 +224,6 @@ def _probe_remote_validators(
             _is_zip_response(fallback),
         )
 
-
 def _header_change_reasons(
     previous: QuarterFingerprint,
     *,
@@ -274,7 +266,6 @@ def _header_change_reasons(
     if not reasons and not compared_any:
         reasons.append("No comparable HTTP validators returned")
     return reasons
-
 
 def check_for_revisions(
     manifest: dict[Quarter, QuarterFingerprint],
@@ -422,7 +413,6 @@ def check_for_revisions(
             client.close()
 
     return result
-
 
 def populate_manifest(
     end_quarter: Quarter | str,

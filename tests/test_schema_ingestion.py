@@ -10,8 +10,12 @@ import polars as pl
 from src.download import extract_release_csvs
 from src.merge import (
     align_and_concat,
+    dataframe_to_parquet_bytes,
     dataframe_to_zip_bytes,
+    merge_dataset_from_parquet,
+    read_release_parquet,
     read_text_and_merge,
+    save_dataframe_as_parquet,
     save_dataframe_as_zip,
 )
 from src.models import Quarter
@@ -343,6 +347,89 @@ class TestZipSerialization(unittest.TestCase):
                     decimal_comma=False,
                 )
         self.assertEqual(restored.to_dict(as_series=False), df.to_dict(as_series=False))
+
+
+class TestParquetSerialization(unittest.TestCase):
+    def test_dataframe_to_parquet_bytes_round_trips_exact_dtypes_and_leading_zeros(self):
+        hogar_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2"],
+                "NRO_HOGAR": pl.Series([1, 2], dtype=pl.Int8),
+                "ANO4": pl.Series([2025, 2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4, 4], dtype=pl.Int8),
+                "PONDERA": pl.Series([120, 450], dtype=pl.Int32),
+                "ITF": pl.Series([500000, None], dtype=pl.Int64),
+                "IPCF": pl.Series([125000.5, 0.0], dtype=pl.Float64),
+                "DECIFR": pl.Series(["04", "00"], dtype=pl.String),
+            }
+        )
+
+        pq_buf = dataframe_to_parquet_bytes(hogar_df, label="hogar_data.parquet")
+        self.assertEqual(pq_buf.tell(), 0)
+        self.assertEqual(pq_buf.getvalue()[:4], b"PAR1")
+        self.assertEqual(pq_buf.getvalue()[-4:], b"PAR1")
+
+        restored = read_release_parquet(pq_buf, schema=HOGAR_SCHEMA)
+        self.assertEqual(restored.schema, hogar_df.schema)
+        self.assertEqual(
+            restored.to_dict(as_series=False), hogar_df.to_dict(as_series=False)
+        )
+
+    def test_save_dataframe_as_parquet_reconciles_dtypes_and_enforces_strict_columns(self):
+        # Intentionally store ITF as Int32 and DECIFR as String to check reconciliation
+        df = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "ANO4": pl.Series([2025], dtype=pl.Int64),
+                "ITF": pl.Series([1000], dtype=pl.Int32),
+                "DECIFR": pl.Series(["07"], dtype=pl.String),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pq_path = Path(tmpdir) / "hogar_data.parquet"
+            saved = save_dataframe_as_parquet(df, pq_path)
+            self.assertEqual(saved, pq_path)
+            with self.assertLogs("src.merge", level=logging.WARNING):
+                restored = read_release_parquet(pq_path, schema=HOGAR_SCHEMA)
+            self.assertEqual(restored.schema["ANO4"], pl.Int16)
+            self.assertEqual(restored.schema["ITF"], pl.Int64)
+            self.assertEqual(restored["DECIFR"].to_list(), ["07"])
+
+            bad_df = df.with_columns(pl.lit(1).alias("UNEXPECTED_COL"))
+            bad_path = Path(tmpdir) / "bad.parquet"
+            bad_df.write_parquet(bad_path)
+            with self.assertRaises(UnexpectedColumnsError):
+                read_release_parquet(bad_path, schema=HOGAR_SCHEMA, strict_columns=True)
+
+    def test_merge_dataset_from_parquet_replaces_revised_quarter_and_sorts(self):
+        base_df = pl.DataFrame(
+            {
+                "CODUSU": ["H3", "H1", "H2_OLD"],
+                "NRO_HOGAR": pl.Series([1, 1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024, 2024, 2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([3, 1, 2], dtype=pl.Int8),
+                "ITF": pl.Series([300, 100, 200], dtype=pl.Int64),
+            }
+        )
+        pq_buf = dataframe_to_parquet_bytes(base_df)
+        revised_q2 = pl.DataFrame(
+            {
+                "CODUSU": ["H2_NEW"],
+                "NRO_HOGAR": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([2], dtype=pl.Int8),
+                "ITF": pl.Series([999], dtype=pl.Int64),
+            }
+        )
+        merged = merge_dataset_from_parquet(
+            pq_buf,
+            [revised_q2],
+            schema=HOGAR_SCHEMA,
+            replace_quarters=[Quarter.parse("24-2T")],
+        )
+        self.assertEqual(merged["CODUSU"].to_list(), ["H1", "H2_NEW", "H3"])
+        self.assertEqual(merged["TRIMESTRE"].to_list(), [1, 2, 3])
+        self.assertEqual(merged["ITF"].to_list(), [100, 999, 300])
 
 
 if __name__ == "__main__":
