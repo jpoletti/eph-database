@@ -1,9 +1,10 @@
-"""CLI entrypoint orchestrating the EPH database update pipeline."""
+"""High-level orchestration for EPH discovery, update, rebuild, and upload flows."""
 
 from __future__ import annotations
 
-import argparse
+from dataclasses import dataclass
 from io import BytesIO
+import json
 import logging
 import os
 from pathlib import Path
@@ -12,38 +13,42 @@ import time
 import polars as pl
 import requests
 
-from src.backfill import (
+from eph_database.data.backfill import (
     build_dataset_from_zips,
-    build_quarter_urls,
     validate_zip_archives,
 )
-from src.discovery import (
-    discover_new_quarters,
-    read_last_known_quarter,
-    write_last_known_quarter,
-)
-from src.download import (
-    download_release_parquet,
-    download_release_zip,
-    extract_new_zips,
-    extract_release_csv,
-)
-from src.http import build_http_session
-from src.manifest import (
-    check_for_revisions,
-    fetch_zip_with_fingerprint,
-    populate_manifest,
-    read_manifest,
-    write_manifest,
-)
-from src.merge import (
+from eph_database.data.merge import (
     merge_dataframe,
     read_release_parquet,
     save_dataframe_as_parquet,
     save_dataframe_as_zip,
     summarize_dataset,
 )
-from src.models import (
+from eph_database.data.quality import (
+    CROSS_TABLE_JOIN_KEYS,
+    QualityCheckError,
+    read_and_validate_eph_table,
+    read_eph_table,
+    validate_merged_dataset,
+    validate_quarter_pair,
+    verify_parquet_file,
+)
+from eph_database.data.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
+from eph_database.github.releases import (
+    build_initial_release_notes,
+    build_rebuild_release_tag,
+    build_release_metadata,
+    build_release_notes,
+    build_release_tag,
+    compute_asset_info,
+    publish_release,
+    resolve_available_release_tag,
+    resolve_github_token,
+    write_release_metadata,
+    write_sha256sums,
+)
+from eph_database.http import build_http_session
+from eph_database.models import (
     DatasetSummary,
     DiscoveryResult,
     ParquetFallbackEvent,
@@ -53,26 +58,82 @@ from src.models import (
     QuarterFingerprint,
     RevisionCheckResult,
 )
-from src.quality import (
-    QualityCheckError,
-    read_and_validate_eph_table,
-    read_eph_table,
+from eph_database.sources.discovery import (
+    build_quarter_urls,
+    discover_new_quarters,
+    read_last_known_quarter,
+    write_last_known_quarter,
 )
-from src.releases import (
-    build_initial_release_notes,
-    build_rebuild_release_tag,
-    build_release_metadata,
-    build_release_notes,
-    build_release_tag,
-    publish_release,
-    resolve_available_release_tag,
-    resolve_github_token,
-    write_release_metadata,
-    write_sha256sums,
+from eph_database.sources.download import (
+    download_release_parquet,
+    download_release_zip,
+    extract_new_zips,
+    extract_release_csv,
 )
-from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
+from eph_database.sources.manifest import (
+    check_for_revisions,
+    fetch_zip_with_fingerprint,
+    read_manifest,
+    write_manifest,
+)
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Outcome of a read-only ``check`` run against INDEC."""
+
+    last_known: Quarter
+    discovery: DiscoveryResult
+    revisions: RevisionCheckResult | None = None
+
+    @property
+    def has_updates(self) -> bool:
+        """True when new quarters or upstream revisions were detected."""
+        revised = self.revisions.revised if self.revisions is not None else {}
+        return bool(self.discovery.discovered or revised)
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to a JSON-friendly dictionary."""
+        revised = self.revisions.revised if self.revisions is not None else {}
+        return {
+            "last_known_quarter": self.last_known.code,
+            "has_updates": self.has_updates,
+            "catalog_succeeded": self.discovery.catalog_succeeded,
+            "catalog_count": self.discovery.catalog_count,
+            "catalog_latest": (
+                self.discovery.catalog_latest.code
+                if self.discovery.catalog_latest is not None
+                else None
+            ),
+            "new_quarters": [
+                {
+                    "quarter": q.code,
+                    "layer": item.layer,
+                    "url": item.url,
+                }
+                for q, item in self.discovery.discovered.items()
+            ],
+            "revised_quarters": [
+                {
+                    "quarter": q.code,
+                    "reasons": list(rev.reasons),
+                    "url": rev.url,
+                }
+                for q, rev in sorted(revised.items())
+            ],
+            "checked_tracked_quarters": (
+                self.revisions.checked_count
+                if self.revisions is not None
+                else 0
+            ),
+            "failed_revision_checks": (
+                {q.code: err for q, err in self.revisions.failed_checks.items()}
+                if self.revisions is not None
+                else {}
+            ),
+        }
 
 
 def _emit_github_annotation(level: str, title: str, message: str) -> None:
@@ -238,7 +299,7 @@ def format_step_summary(
         status_text = (
             f"FAILED ({len(failed)}/{len(reports)} check(s) failed)"
             if failed
-            else f"PASSED ({len(reports)}/{len(reports)} table(s))"
+            else f"PASSED ({len(reports)}/{len(reports)} check(s))"
         )
         lines.append(f"- **Data quality checks**: {status_text}")
 
@@ -381,6 +442,65 @@ def _write_release_artifacts(
     return [*data_asset_paths, checksums_path, metadata_path], asset_infos
 
 
+def _assert_reports_passed(
+    reports: list[QualityReport], *, context: str
+) -> None:
+    """Raise ``QualityCheckError`` if any report in ``reports`` failed."""
+    failed = [r for r in reports if not r.passed]
+    if failed:
+        summary = "\n".join(r.summary() for r in failed)
+        raise QualityCheckError(
+            f"Aborting {context} because {len(failed)} data quality "
+            f"check(s) failed:\n{summary}"
+        )
+
+
+def run_check(
+    config: PipelineConfig | None = None,
+    *,
+    check_revisions: bool = True,
+) -> CheckResult:
+    """Check INDEC for new quarters and revisions without modifying state or files."""
+    cfg = config or PipelineConfig()
+    last_known = read_last_known_quarter(cfg.state_file)
+    logger.info("Last known quarter: %s", last_known.code)
+
+    manifest = read_manifest(cfg.manifest_file)
+    if check_revisions and not manifest:
+        logger.warning(
+            "Manifest file %s is missing or empty; skipping historical "
+            "revision check. Run `eph-db populate-manifest` to bootstrap it.",
+            cfg.manifest_file,
+        )
+
+    with build_http_session() as session:
+        discovery = discover_new_quarters(
+            last_known,
+            n_quarters=cfg.lookahead_quarters,
+            session=session,
+        )
+        revisions: RevisionCheckResult | None = None
+        if check_revisions and manifest:
+            tracked = {
+                q: fp for q, fp in manifest.items() if q <= last_known
+            }
+            revisions = check_for_revisions(
+                tracked,
+                catalog=discovery.catalog,
+                session=session,
+            )
+            revisions.downloaded_zips.clear()
+
+    write_github_step_summary(
+        format_step_summary(last_known, discovery, revisions=revisions)
+    )
+    return CheckResult(
+        last_known=last_known,
+        discovery=discovery,
+        revisions=revisions,
+    )
+
+
 def run_pipeline(
     config: PipelineConfig | None = None,
     *,
@@ -406,8 +526,7 @@ def run_pipeline(
     if check_revisions and not manifest:
         logger.warning(
             "Manifest file %s is missing or empty; skipping historical "
-            "revision check. Run `python main.py --populate-manifest` to "
-            "bootstrap it.",
+            "revision check. Run `eph-db populate-manifest` to bootstrap it.",
             cfg.manifest_file,
         )
 
@@ -535,12 +654,13 @@ def run_pipeline(
             updated_fingerprints[quarter] = fp
 
         incoming_zips = dict(sorted(incoming_zips.items()))
+        incoming_quarters = list(incoming_zips.keys())
         new_hogar_txts, new_ind_txts = extract_new_zips(incoming_zips)
         del incoming_zips
 
-        # 3. Parse and run data quality checks on all incoming (new + revised) quarters
+        # 3. Parse and run pre-merge + cross-table quality checks on incoming quarters
         reports: list[QualityReport] = []
-        new_hogar_dfs = []
+        new_hogar_by_quarter: dict[Quarter, pl.DataFrame] = {}
         for quarter, txt_buf in new_hogar_txts.items():
             df, report = read_and_validate_eph_table(
                 txt_buf,
@@ -548,13 +668,14 @@ def run_pipeline(
                 dataset="hogar",
                 expected_quarter=quarter,
                 source_name=f"{quarter.code}-hogar.txt",
+                min_rows=cfg.min_hogar_rows,
             )
             logger.info("\n%s", report.summary())
             reports.append(report)
-            new_hogar_dfs.append(df)
+            new_hogar_by_quarter[quarter] = df
         del new_hogar_txts
 
-        new_ind_dfs = []
+        new_ind_by_quarter: dict[Quarter, pl.DataFrame] = {}
         for quarter, txt_buf in new_ind_txts.items():
             df, report = read_and_validate_eph_table(
                 txt_buf,
@@ -562,14 +683,24 @@ def run_pipeline(
                 dataset="individual",
                 expected_quarter=quarter,
                 source_name=f"{quarter.code}-individual.txt",
+                min_rows=cfg.min_individual_rows,
             )
             logger.info("\n%s", report.summary())
             reports.append(report)
-            new_ind_dfs.append(df)
+            new_ind_by_quarter[quarter] = df
         del new_ind_txts
 
-        failed_reports = [r for r in reports if not r.passed]
-        if failed_reports:
+        for quarter in incoming_quarters:
+            cross_report = validate_quarter_pair(
+                new_hogar_by_quarter[quarter],
+                new_ind_by_quarter[quarter],
+                quarter=quarter,
+                max_orphan_ratio=cfg.max_orphan_ratio,
+            )
+            logger.info("\n%s", cross_report.summary())
+            reports.append(cross_report)
+
+        if any(not r.passed for r in reports):
             write_github_step_summary(
                 format_step_summary(
                     last_known,
@@ -581,13 +712,13 @@ def run_pipeline(
                     skip_upload=skip_upload,
                 )
             )
-            summary = "\n".join(r.summary() for r in failed_reports)
-            raise QualityCheckError(
-                f"Aborting update because {len(failed_reports)} data quality "
-                f"check(s) failed:\n{summary}"
-            )
+            _assert_reports_passed(reports, context="update")
 
-        # 4. Merge one dataset at a time to keep peak RAM low (Parquet-first with CSV fallback)
+        new_hogar_dfs = [new_hogar_by_quarter[q] for q in incoming_quarters]
+        new_ind_dfs = [new_ind_by_quarter[q] for q in incoming_quarters]
+        del new_hogar_by_quarter, new_ind_by_quarter
+
+        # 4. Merge one dataset at a time (Parquet-first with CSV fallback) + post-merge gates
         parquet_fallbacks: list[ParquetFallbackEvent] = []
         dataset_summaries: dict[str, DatasetSummary] = {}
 
@@ -601,6 +732,21 @@ def run_pipeline(
         )
         if hogar_fallback is not None:
             parquet_fallbacks.append(hogar_fallback)
+        base_hogar_summary = summarize_dataset(base_hogar, dataset="hogar")
+        hogar_dropped = sum(
+            base_hogar_summary.rows_per_quarter.get(q.code, 0)
+            for q in revised_quarters
+        )
+        hogar_expected_rows = (
+            base_hogar.height
+            - hogar_dropped
+            + sum(df.height for df in new_hogar_dfs)
+        )
+        hogar_expected_quarters = (
+            set(base_hogar_summary.quarters)
+            - {q.code for q in revised_quarters}
+        ) | {q.code for q in incoming_quarters}
+
         merged_hogar = merge_dataframe(
             base_hogar,
             new_hogar_dfs,
@@ -608,10 +754,25 @@ def run_pipeline(
             replace_quarters=revised_quarters,
         )
         del base_hogar, new_hogar_dfs
+        hogar_post_report = validate_merged_dataset(
+            merged_hogar,
+            dataset="hogar",
+            expected_quarters=hogar_expected_quarters,
+            expected_row_count=hogar_expected_rows,
+        )
+        logger.info("\n%s", hogar_post_report.summary())
+        reports.append(hogar_post_report)
+        _assert_reports_passed([hogar_post_report], context="update")
+
         dataset_summaries["hogar"] = summarize_dataset(
             merged_hogar, dataset="hogar"
         )
         save_dataframe_as_parquet(merged_hogar, cfg.hogar_parquet)
+        verify_parquet_file(
+            cfg.hogar_parquet,
+            expected_rows=merged_hogar.height,
+            expected_columns=merged_hogar.columns,
+        )
         save_dataframe_as_zip(merged_hogar, cfg.hogar_zip, cfg.hogar_csv)
         del merged_hogar
 
@@ -625,6 +786,18 @@ def run_pipeline(
         )
         if ind_fallback is not None:
             parquet_fallbacks.append(ind_fallback)
+        base_ind_summary = summarize_dataset(base_ind, dataset="individual")
+        ind_dropped = sum(
+            base_ind_summary.rows_per_quarter.get(q.code, 0)
+            for q in revised_quarters
+        )
+        ind_expected_rows = (
+            base_ind.height - ind_dropped + sum(df.height for df in new_ind_dfs)
+        )
+        ind_expected_quarters = (
+            set(base_ind_summary.quarters) - {q.code for q in revised_quarters}
+        ) | {q.code for q in incoming_quarters}
+
         merged_ind = merge_dataframe(
             base_ind,
             new_ind_dfs,
@@ -632,10 +805,25 @@ def run_pipeline(
             replace_quarters=revised_quarters,
         )
         del base_ind, new_ind_dfs
+        ind_post_report = validate_merged_dataset(
+            merged_ind,
+            dataset="individual",
+            expected_quarters=ind_expected_quarters,
+            expected_row_count=ind_expected_rows,
+        )
+        logger.info("\n%s", ind_post_report.summary())
+        reports.append(ind_post_report)
+        _assert_reports_passed([ind_post_report], context="update")
+
         dataset_summaries["individual"] = summarize_dataset(
             merged_ind, dataset="individual"
         )
         save_dataframe_as_parquet(merged_ind, cfg.individual_parquet)
+        verify_parquet_file(
+            cfg.individual_parquet,
+            expected_rows=merged_ind.height,
+            expected_columns=merged_ind.columns,
+        )
         save_dataframe_as_zip(merged_ind, cfg.individual_zip, cfg.individual_csv)
         del merged_ind
 
@@ -753,7 +941,9 @@ def run_rebuild(
     else:
         end_q = read_last_known_quarter(cfg.state_file)
 
-    logger.info("Rebuilding EPH database from %s through %s", start_q.code, end_q.code)
+    logger.info(
+        "Rebuilding EPH database from %s through %s", start_q.code, end_q.code
+    )
 
     with build_http_session() as session:
         quarter_urls = build_quarter_urls(
@@ -792,39 +982,80 @@ def run_rebuild(
         dataset_summaries: dict[str, DatasetSummary] = {}
 
         hogar_df, hogar_reports = build_dataset_from_zips(
-            zip_files, dataset="hogar", schema=HOGAR_SCHEMA
+            zip_files,
+            dataset="hogar",
+            schema=HOGAR_SCHEMA,
+            min_rows=cfg.min_hogar_rows,
         )
-        failed_hogar = [r for r in hogar_reports if not r.passed]
-        if failed_hogar:
-            summary = "\n".join(r.summary() for r in failed_hogar)
-            raise QualityCheckError(
-                f"Aborting rebuild because {len(failed_hogar)} hogar quality "
-                f"check(s) failed:\n{summary}"
-            )
+        _assert_reports_passed(hogar_reports, context="rebuild (hogar)")
+        hogar_post = validate_merged_dataset(
+            hogar_df,
+            dataset="hogar",
+            expected_quarters=quarters,
+            expected_row_count=sum(r.row_count for r in hogar_reports),
+        )
+        logger.info("\n%s", hogar_post.summary())
+        _assert_reports_passed([hogar_post], context="rebuild (hogar post-merge)")
+
+        hogar_total_rows = hogar_df.height
+        hogar_keys = hogar_df.select(list(CROSS_TABLE_JOIN_KEYS)).unique()
         dataset_summaries["hogar"] = summarize_dataset(hogar_df, dataset="hogar")
         save_dataframe_as_parquet(hogar_df, cfg.hogar_parquet)
+        verify_parquet_file(
+            cfg.hogar_parquet,
+            expected_rows=hogar_df.height,
+            expected_columns=hogar_df.columns,
+        )
         save_dataframe_as_zip(hogar_df, cfg.hogar_zip, cfg.hogar_csv)
         del hogar_df
 
         ind_df, ind_reports = build_dataset_from_zips(
-            zip_files, dataset="individual", schema=INDIVIDUAL_SCHEMA
+            zip_files,
+            dataset="individual",
+            schema=INDIVIDUAL_SCHEMA,
+            min_rows=cfg.min_individual_rows,
         )
         del zip_files
-        failed_ind = [r for r in ind_reports if not r.passed]
-        if failed_ind:
-            summary = "\n".join(r.summary() for r in failed_ind)
-            raise QualityCheckError(
-                f"Aborting rebuild because {len(failed_ind)} individual quality "
-                f"check(s) failed:\n{summary}"
+        _assert_reports_passed(ind_reports, context="rebuild (individual)")
+        ind_post = validate_merged_dataset(
+            ind_df,
+            dataset="individual",
+            expected_quarters=quarters,
+            expected_row_count=sum(r.row_count for r in ind_reports),
+        )
+        logger.info("\n%s", ind_post.summary())
+        _assert_reports_passed(
+            [ind_post], context="rebuild (individual post-merge)"
+        )
+
+        cross_report = validate_quarter_pair(
+            hogar_keys,
+            ind_df,
+            source_name="rebuild-cross-table",
+            max_orphan_ratio=cfg.max_orphan_ratio,
+        )
+        if ind_df.height < hogar_total_rows:
+            cross_report.errors.append(
+                f"Individual table ({ind_df.height:,} rows) has fewer rows "
+                f"than hogar table ({hogar_total_rows:,} rows)."
             )
+        del hogar_keys
+        logger.info("\n%s", cross_report.summary())
+        _assert_reports_passed([cross_report], context="rebuild (cross-table)")
+
         dataset_summaries["individual"] = summarize_dataset(
             ind_df, dataset="individual"
         )
         save_dataframe_as_parquet(ind_df, cfg.individual_parquet)
+        verify_parquet_file(
+            cfg.individual_parquet,
+            expected_rows=ind_df.height,
+            expected_columns=ind_df.columns,
+        )
         save_dataframe_as_zip(ind_df, cfg.individual_zip, cfg.individual_csv)
         del ind_df
 
-        reports = [*hogar_reports, *ind_reports]
+        reports = [*hogar_reports, *ind_reports, hogar_post, ind_post, cross_report]
         release_tag = build_rebuild_release_tag(end_q, tag_override=tag_override)
         if not tag_override and not dry_run and not skip_upload:
             release_tag = resolve_available_release_tag(
@@ -872,16 +1103,20 @@ def run_rebuild(
         f"## EPH Full Rebuild: `{start_q.code}` -> `{end_q.code}` ({len(quarters)} quarters)",
         "",
         f"- **Release tag**: `{release_tag}`",
-        f"- **Data quality checks**: PASSED ({len(reports)}/{len(reports)} table(s))",
+        f"- **Data quality checks**: PASSED ({len(reports)}/{len(reports)} check(s))",
     ]
     if release_url:
         summary_lines.append(f"- **GitHub Release**: {release_url}")
     elif dry_run:
-        summary_lines.append("- **Run mode**: `dry-run` (no release uploaded or state updated)")
+        summary_lines.append(
+            "- **Run mode**: `dry-run` (no release uploaded or state updated)"
+        )
     elif draft:
         summary_lines.append("- **Run mode**: `draft` (state file not updated)")
     elif skip_upload:
-        summary_lines.append("- **Run mode**: `skip-upload` (built local release assets only)")
+        summary_lines.append(
+            "- **Run mode**: `skip-upload` (built local release assets only)"
+        )
     summary_lines.extend(
         [
             "",
@@ -902,132 +1137,86 @@ def run_rebuild(
     return end_q
 
 
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Check INDEC for new or revised EPH quarters, validate, merge, "
-            "and publish."
+def run_upload(
+    config: PipelineConfig | None = None,
+    *,
+    metadata_file: str | Path | None = None,
+    repo_override: str | None = None,
+    tag_override: str | None = None,
+    draft: bool = False,
+    dry_run: bool = False,
+    verify_checksums: bool = True,
+) -> dict[str, object]:
+    """Upload already-built local release assets described by ``metadata.json``."""
+    cfg = config or PipelineConfig()
+    meta_path = Path(metadata_file) if metadata_file is not None else cfg.metadata_file
+    if not meta_path.is_file():
+        raise FileNotFoundError(
+            f"Metadata file not found: {meta_path}. Run `eph-db rebuild --skip-upload` "
+            "or `eph-db update --skip-upload` first."
         )
-    )
-    parser.add_argument(
-        "--repo",
-        default="jpoletti/eph-database",
-        help="Target GitHub repository in 'owner/repo' format.",
-    )
-    parser.add_argument(
-        "--state-file",
-        type=Path,
-        default=Path("last_known_quarter.txt"),
-        help="Path to the file storing the last known quarter.",
-    )
-    parser.add_argument(
-        "--manifest-file",
-        type=Path,
-        default=Path("quarters_manifest.json"),
-        help="Path to the JSON manifest tracking per-quarter INDEC fingerprints.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Run discovery, revision check, download, quality checks, and merge without uploading or updating state.",
-    )
-    parser.add_argument(
-        "--draft",
-        action="store_true",
-        help="Create a draft GitHub release (does not mark as latest or update state).",
-    )
-    parser.add_argument(
-        "--skip-upload",
-        action="store_true",
-        help="Build release assets locally without calling GitHub Releases.",
-    )
-    parser.add_argument(
-        "--skip-revision-check",
-        action="store_true",
-        help="Skip checking previously ingested quarters in the manifest for INDEC revisions.",
-    )
-    parser.add_argument(
-        "--populate-manifest",
-        action="store_true",
-        help=(
-            "Bootstrap quarters_manifest.json by streaming and hashing one "
-            "INDEC ZIP at a time from --start-quarter through the state file's "
-            "last known quarter."
-        ),
-    )
-    parser.add_argument(
-        "--rebuild",
-        action="store_true",
-        help=(
-            "Rebuild the full database from INDEC ZIPs (--start-quarter through "
-            "--end-quarter or --state-file) and emit Parquet, CSV ZIP, "
-            "SHA256SUMS.txt, and metadata.json release assets."
-        ),
-    )
-    parser.add_argument(
-        "--start-quarter",
-        default="16-2T",
-        help="First quarter to include for --populate-manifest or --rebuild (default: 16-2T).",
-    )
-    parser.add_argument(
-        "--end-quarter",
-        default=None,
-        help="Last quarter to include for --rebuild (default: value in --state-file).",
-    )
-    parser.add_argument(
-        "--tag",
-        default=None,
-        help="Explicit GitHub Release tag override for --rebuild (default: <end-quarter>-YYYYMMDD).",
-    )
-    parser.add_argument(
-        "--delay",
-        type=float,
-        default=0.2,
-        help="Seconds to pause between INDEC downloads during --rebuild (default: 0.2).",
-    )
-    return parser.parse_args()
 
+    if not dry_run:
+        resolve_github_token()
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    args = _parse_args()
-    config = PipelineConfig(
-        repo=args.repo,
-        state_file=args.state_file,
-        manifest_file=args.manifest_file,
-    )
-    if args.populate_manifest:
-        end_quarter = read_last_known_quarter(config.state_file)
-        populate_manifest(
-            end_quarter,
-            start_quarter=args.start_quarter,
-            manifest_path=config.manifest_file,
-            show_progress=True,
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    base_dir = meta_path.parent
+    repo = repo_override or str(meta.get("repo") or cfg.repo)
+    tag = tag_override or str(meta["release_tag"])
+    assets_meta: list[dict[str, object]] = list(meta.get("assets", []))
+    if not assets_meta:
+        raise ValueError(f"No assets listed in {meta_path}.")
+
+    asset_paths: list[Path] = []
+    for entry in assets_meta:
+        name = str(entry["name"])
+        candidate = base_dir / name
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Listed release asset not found: {candidate}")
+        if verify_checksums and entry.get("sha256"):
+            actual = compute_asset_info(candidate)
+            if actual["sha256"] != entry["sha256"]:
+                raise QualityCheckError(
+                    f"Checksum mismatch for '{candidate}': expected "
+                    f"{entry['sha256']}, got {actual['sha256']}."
+                )
+        asset_paths.append(candidate)
+
+    checksums_path = base_dir / cfg.checksums_file.name
+    if checksums_path.is_file():
+        asset_paths.append(checksums_path)
+    asset_paths.append(meta_path)
+
+    quarters_covered = [
+        Quarter.parse(code) for code in meta.get("quarters_covered", [])
+    ]
+    latest_quarter = Quarter.parse(str(meta["latest_quarter"]))
+    if meta.get("release_type") == "rebuild":
+        notes = build_initial_release_notes(
+            quarters_covered, assets=assets_meta
         )
-        return
-
-    if args.rebuild:
-        run_rebuild(
-            config,
-            start_quarter=args.start_quarter,
-            end_quarter=args.end_quarter,
-            tag_override=args.tag,
-            dry_run=args.dry_run,
-            draft=args.draft,
-            skip_upload=args.skip_upload,
-            delay=args.delay,
-            show_progress=True,
+    else:
+        new_quarters = [
+            Quarter.parse(code)
+            for code in meta.get("newly_added_quarters", [])
+        ]
+        notes = build_release_notes(
+            new_quarters,
+            latest_quarter=latest_quarter,
+            assets=assets_meta,
         )
-        return
 
-    run_pipeline(
-        config,
-        dry_run=args.dry_run,
-        draft=args.draft,
-        skip_upload=args.skip_upload,
-        check_revisions=not args.skip_revision_check,
-    )
-
-
-if __name__ == "__main__":
-    main()
+    with build_http_session() as session:
+        result = publish_release(
+            repo=repo,
+            tag=tag,
+            asset_paths=asset_paths,
+            notes=notes,
+            draft=draft,
+            make_latest=not draft,
+            dry_run=dry_run,
+            session=session,
+        )
+    if result.get("html_url"):
+        logger.info("Published GitHub release: %s", result["html_url"])
+    return result

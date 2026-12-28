@@ -1,5 +1,5 @@
-from contextlib import redirect_stdout
-from datetime import date, datetime, timezone
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, date, datetime
 import io
 import json
 import logging
@@ -13,55 +13,41 @@ import zipfile
 import polars as pl
 import requests
 
-from main import (
-    format_step_summary,
-    run_pipeline,
-    run_rebuild,
-    write_github_step_summary,
-)
-from src.alerts import (
-    DEFAULT_LABEL,
-    GitHubApiError,
-    close_failure_issues_on_recovery,
-    report_scheduled_failure,
-)
-from src.backfill import (
+from eph_database.cli import parse_args
+from eph_database.data.backfill import (
     build_dataset_from_zips,
     build_quarter_urls,
     validate_zip_archives,
 )
-from src.discovery import (
-    candidate_quarters,
-    discover_new_quarters,
-    fetch_indec_catalog_urls,
-    find_new_quarters,
-    is_zip_available,
-    parse_indec_catalog_html,
-    parse_quarter_from_filename,
-)
-from src.download import (
-    download_new_zips,
-    download_release_parquet,
-    extract_new_zips,
-    extract_txt_from_zip,
-    iter_dataset_txts,
-)
-from src.http import DEFAULT_RETRY_STATUS_CODES, build_http_session
-from src.manifest import (
-    check_for_revisions,
-    fingerprint_zip,
-    populate_manifest,
-    read_manifest,
-    write_manifest,
-)
-from src.merge import (
+from eph_database.data.merge import (
     dataframe_to_parquet_bytes,
     dataframe_to_zip_bytes,
     drop_quarters,
     merge_dataset,
     summarize_dataset,
 )
-from src.models import (
+from eph_database.data.quality import QualityCheckError
+from eph_database.data.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
+from eph_database.github.alerts import (
+    GitHubApiError,
+    close_failure_issues_on_recovery,
+    report_scheduled_failure,
+)
+from eph_database.github.releases import (
+    build_initial_release_notes,
+    build_rebuild_release_tag,
+    build_release_metadata,
+    build_release_notes,
+    build_release_tag,
+    build_sha256sums,
+    guess_asset_content_type,
+    publish_release,
+    resolve_available_release_tag,
+    write_release_metadata,
+    write_sha256sums,
+)
+from eph_database.http import DEFAULT_RETRY_STATUS_CODES, build_http_session
+from eph_database.models import (
     INDEC_BASES_PARTIAL_URL,
     INDEC_BASES_SHELL_URL,
     DiscoveredQuarter,
@@ -74,20 +60,37 @@ from src.models import (
     RevisedQuarter,
     RevisionCheckResult,
 )
-from src.releases import (
-    build_initial_release_notes,
-    build_rebuild_release_tag,
-    build_release_metadata,
-    build_release_notes,
-    build_release_tag,
-    build_sha256sums,
-    guess_asset_content_type,
-    publish_release,
-    resolve_available_release_tag,
-    resolve_github_token,
-    write_sha256sums,
+from eph_database.pipeline import (
+    format_step_summary,
+    run_check,
+    run_pipeline,
+    run_rebuild,
+    run_upload,
+    write_github_step_summary,
 )
-from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
+from eph_database.sources.discovery import (
+    candidate_quarters,
+    discover_new_quarters,
+    fetch_indec_catalog_urls,
+    find_new_quarters,
+    is_zip_available,
+    parse_indec_catalog_html,
+    parse_quarter_from_filename,
+)
+from eph_database.sources.download import (
+    download_new_zips,
+    download_release_parquet,
+    extract_new_zips,
+    extract_txt_from_zip,
+    iter_dataset_txts,
+)
+from eph_database.sources.manifest import (
+    check_for_revisions,
+    fingerprint_zip,
+    populate_manifest,
+    read_manifest,
+    write_manifest,
+)
 
 
 def _make_response(
@@ -274,7 +277,7 @@ class TestCatalogParsing(unittest.TestCase):
           <a href="/ftp/cuadros/menusuperior/eph/EPH_usu_2_Trim_2026_txt.zip"><li>Formato txt</li></a>
         </ul>
         """
-        with self.assertLogs("src.discovery", level=logging.WARNING) as cm:
+        with self.assertLogs("eph_database.sources.discovery", level=logging.WARNING) as cm:
             catalog = parse_indec_catalog_html(html)
         self.assertEqual([q.code for q in catalog], ["26-2T", "26-3T"])
         self.assertTrue(any("mismatch" in line.lower() for line in cm.output))
@@ -495,7 +498,7 @@ class TestReporting(unittest.TestCase):
         self.assertIn("Found 1 new quarter(s)", md)
         self.assertIn("Layer 2 (fallback URL probe)", md)
         self.assertIn("Warning:", md)
-        self.assertIn("PASSED (1/1 table(s))", md)
+        self.assertIn("PASSED (1/1 check(s))", md)
 
 
 class TestDownloadExtract(unittest.TestCase):
@@ -516,7 +519,7 @@ class TestDownloadExtract(unittest.TestCase):
             ),
         ]
 
-        with patch("src.download.time.sleep") as mock_sleep:
+        with patch("eph_database.sources.download.time.sleep") as mock_sleep:
             zips = download_new_zips(
                 {q1: q1.indec_url(), q2: q2.indec_url()},
                 session=session,
@@ -1370,10 +1373,12 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
                 checksums_file=checksums_file,
                 metadata_file=metadata_file,
                 lookahead_quarters=1,
+                min_hogar_rows=1,
+                min_individual_rows=1,
             )
 
             with (
-                patch("main.build_http_session", return_value=mock_session),
+                patch("eph_database.pipeline.build_http_session", return_value=mock_session),
                 patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
             ):
                 result_quarter = run_pipeline(cfg)
@@ -1560,7 +1565,7 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
                 datasets={"hogar": summary},
                 assets=infos,
                 new_quarters=[Quarter.parse("25-1T")],
-                generated_at=datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc),
+                generated_at=datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC),
             )
             self.assertEqual(meta["schema_version"], 1)
             self.assertEqual(meta["release_type"], "update")
@@ -1682,11 +1687,13 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
                 checksums_file=tmp / "SHA256SUMS.txt",
                 metadata_file=tmp / "metadata.json",
                 lookahead_quarters=1,
+                min_hogar_rows=1,
+                min_individual_rows=1,
             )
 
             stdout_buf = io.StringIO()
             with (
-                patch("main.build_http_session", return_value=mock_session),
+                patch("eph_database.pipeline.build_http_session", return_value=mock_session),
                 patch.dict(
                     os.environ,
                     {
@@ -1795,11 +1802,13 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
                 checksums_file=tmp / "SHA256SUMS.txt",
                 metadata_file=tmp / "metadata.json",
                 lookahead_quarters=1,
+                min_hogar_rows=1,
+                min_individual_rows=1,
             )
 
             stdout_buf = io.StringIO()
             with (
-                patch("main.build_http_session", return_value=mock_session),
+                patch("eph_database.pipeline.build_http_session", return_value=mock_session),
                 patch.dict(
                     os.environ,
                     {
@@ -1807,7 +1816,7 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
                         "GITHUB_STEP_SUMMARY": str(summary_file),
                     },
                 ),
-                self.assertLogs("main", level=logging.WARNING) as log_cm,
+                self.assertLogs("eph_database.pipeline", level=logging.WARNING) as log_cm,
                 redirect_stdout(stdout_buf),
             ):
                 result_q = run_pipeline(
@@ -1933,10 +1942,12 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
                 individual_parquet=tmp / "individual_data.parquet",
                 checksums_file=tmp / "SHA256SUMS.txt",
                 metadata_file=tmp / "metadata.json",
+                min_hogar_rows=1,
+                min_individual_rows=1,
             )
 
             with (
-                patch("main.build_http_session", return_value=mock_session),
+                patch("eph_database.pipeline.build_http_session", return_value=mock_session),
                 patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
             ):
                 end_q = run_rebuild(
@@ -2131,7 +2142,7 @@ class TestActionsReliabilityAndHardening(unittest.TestCase):
             }
             with (
                 patch.dict(os.environ, clean_env, clear=True),
-                patch("main.build_http_session") as mock_session_factory,
+                patch("eph_database.pipeline.build_http_session") as mock_session_factory,
             ):
                 with self.assertRaises(RuntimeError):
                     run_rebuild(cfg, start_quarter="24-1T", end_quarter="24-2T")
@@ -2169,7 +2180,7 @@ class TestActionsReliabilityAndHardening(unittest.TestCase):
             }
             with (
                 patch.dict(os.environ, clean_env, clear=True),
-                patch("main.build_http_session", return_value=mock_session),
+                patch("eph_database.pipeline.build_http_session", return_value=mock_session),
             ):
                 with self.assertRaises(RuntimeError):
                     run_pipeline(cfg, check_revisions=False)
@@ -2226,7 +2237,7 @@ class TestScheduledFailureAlerts(unittest.TestCase):
                 run_url="https://github.com/jpoletti/eph-database/actions/runs/1001",
                 token="tok",
                 log_path=log_file,
-                now=datetime(2026, 12, 27, 3, 5, 0, tzinfo=timezone.utc),
+                now=datetime(2026, 12, 27, 3, 5, 0, tzinfo=UTC),
                 request_fn=fake_request,
             )
             self.assertEqual(first["action"], "created")
@@ -2240,7 +2251,7 @@ class TestScheduledFailureAlerts(unittest.TestCase):
                 run_url="https://github.com/jpoletti/eph-database/actions/runs/1002",
                 token="tok",
                 log_path=log_file,
-                now=datetime(2026, 12, 28, 3, 5, 0, tzinfo=timezone.utc),
+                now=datetime(2026, 12, 28, 3, 5, 0, tzinfo=UTC),
                 request_fn=fake_request,
             )
             self.assertEqual(second["action"], "updated")
@@ -2277,7 +2288,7 @@ class TestScheduledFailureAlerts(unittest.TestCase):
             repo="jpoletti/eph-database",
             run_url="https://github.com/jpoletti/eph-database/actions/runs/1003",
             token="tok",
-            now=datetime(2026, 12, 29, 3, 5, 0, tzinfo=timezone.utc),
+            now=datetime(2026, 12, 29, 3, 5, 0, tzinfo=UTC),
             request_fn=fake_request,
         )
         self.assertEqual(closed, [7])
@@ -2300,6 +2311,120 @@ class TestScheduledFailureAlerts(unittest.TestCase):
             request_fn=fake_request,
         )
         self.assertEqual(closed, [])
+
+
+class TestCliAndNewSubcommands(unittest.TestCase):
+    def test_parse_args_supports_all_subcommands_and_requires_subcommand(self):
+        update_args = parse_args(["update", "--dry-run", "--skip-revision-check"])
+        self.assertEqual(update_args.command, "update")
+        self.assertTrue(update_args.dry_run)
+        self.assertTrue(update_args.skip_revision_check)
+
+        rebuild_args = parse_args(
+            ["rebuild", "--start-quarter", "24-1T", "--end-quarter", "24-2T", "--draft"]
+        )
+        self.assertEqual(rebuild_args.command, "rebuild")
+        self.assertEqual(rebuild_args.start_quarter, "24-1T")
+        self.assertEqual(rebuild_args.end_quarter, "24-2T")
+        self.assertTrue(rebuild_args.draft)
+
+        check_args = parse_args(["check", "--json", "--skip-revision-check"])
+        self.assertEqual(check_args.command, "check")
+        self.assertTrue(check_args.as_json)
+        self.assertTrue(check_args.skip_revision_check)
+
+        pop_args = parse_args(
+            ["populate-manifest", "--start-quarter", "20-1T", "--end-quarter", "24-2T"]
+        )
+        self.assertEqual(pop_args.command, "populate-manifest")
+        self.assertEqual(pop_args.start_quarter, "20-1T")
+        self.assertEqual(pop_args.end_quarter, "24-2T")
+
+        upload_args = parse_args(["upload", "--tag", "26-2T-manual", "--dry-run"])
+        self.assertEqual(upload_args.command, "upload")
+        self.assertEqual(upload_args.tag, "26-2T-manual")
+        self.assertTrue(upload_args.dry_run)
+
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            parse_args([])
+
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            parse_args(["--rebuild"])
+
+    def test_run_check_is_read_only_and_serializes_summary(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+
+        def fake_head(url, **kwargs):
+            if url == q2.indec_url():
+                return _make_response(200, headers={"Content-Type": "application/zip"})
+            return _make_response(404)
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.head.side_effect = fake_head
+        mock_session.get.return_value = _make_response(404)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            state_file.write_text(q1.code, encoding="utf-8")
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=tmp / "quarters_manifest.json",
+                lookahead_quarters=1,
+            )
+            with patch("eph_database.pipeline.build_http_session", return_value=mock_session):
+                res = run_check(cfg, check_revisions=False)
+
+            self.assertTrue(res.has_updates)
+            payload = res.to_dict()
+            self.assertEqual(payload["last_known_quarter"], "24-1T")
+            self.assertEqual(len(payload["new_quarters"]), 1)
+            self.assertEqual(payload["new_quarters"][0]["quarter"], "24-2T")
+            self.assertEqual(state_file.read_text(encoding="utf-8"), "24-1T")
+
+    def test_run_upload_verifies_checksums_and_publishes_local_assets(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            hogar_pq = tmp / "hogar_data.parquet"
+            hogar_zip = tmp / "hogar_data.zip"
+            hogar_pq.write_bytes(b"PAR1fake-hogarPAR1")
+            hogar_zip.write_bytes(b"PK-hogar")
+
+            checksums_path, infos = write_sha256sums(
+                [hogar_pq, hogar_zip], tmp / "SHA256SUMS.txt"
+            )
+            meta = build_release_metadata(
+                repo="jpoletti/eph-database",
+                tag="24-2T-20261228",
+                latest_quarter=Quarter.parse("24-2T"),
+                datasets={},
+                assets=infos,
+                is_rebuild=True,
+            )
+            meta["quarters_covered"] = ["24-1T", "24-2T"]
+            meta_path = write_release_metadata(meta, tmp / "metadata.json")
+
+            # Dry-run succeeds with matching checksums
+            res = run_upload(metadata_file=meta_path, dry_run=True)
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["payload"]["tag_name"], "24-2T-20261228")
+            self.assertEqual(
+                set(res["assets"]),
+                {
+                    "hogar_data.parquet",
+                    "hogar_data.zip",
+                    checksums_path.name,
+                    meta_path.name,
+                },
+            )
+
+            # Tampering with an asset triggers QualityCheckError before upload
+            hogar_pq.write_bytes(b"TAMPERED")
+            with self.assertRaises(QualityCheckError):
+                run_upload(metadata_file=meta_path, dry_run=True)
 
 
 if __name__ == "__main__":

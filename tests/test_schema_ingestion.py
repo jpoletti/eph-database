@@ -7,9 +7,9 @@ import zipfile
 
 import polars as pl
 
-from src.download import extract_release_csvs
-from src.merge import (
+from eph_database.data.merge import (
     align_and_concat,
+    concat_aligned,
     dataframe_to_parquet_bytes,
     dataframe_to_zip_bytes,
     merge_dataset_from_parquet,
@@ -18,14 +18,20 @@ from src.merge import (
     save_dataframe_as_parquet,
     save_dataframe_as_zip,
 )
-from src.models import Quarter
-from src.quality import (
+from eph_database.data.quality import (
+    QualityCheckError,
     UnexpectedColumnsError,
     normalize_column_name,
     read_and_validate_eph_table,
     read_eph_table,
+    validate_merged_dataset,
+    validate_new_table,
+    validate_quarter_pair,
+    verify_parquet_file,
 )
-from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
+from eph_database.data.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
+from eph_database.models import Quarter
+from eph_database.sources.download import extract_release_csvs
 
 
 class TestColumnNormalization(unittest.TestCase):
@@ -51,7 +57,7 @@ class TestSafeReadingAndMixedTypes(unittest.TestCase):
             ).encode("utf-8")
         )
 
-        with self.assertLogs("src.quality", level=logging.WARNING) as cm:
+        with self.assertLogs("eph_database.data.quality", level=logging.WARNING) as cm:
             df = read_eph_table(
                 raw_txt,
                 schema=HOGAR_SCHEMA,
@@ -111,7 +117,7 @@ class TestSafeReadingAndMixedTypes(unittest.TestCase):
                 "ABC2;2027;20\n"
             ).encode("utf-8")
         )
-        with self.assertLogs("src.quality", level=logging.WARNING):
+        with self.assertLogs("eph_database.data.quality", level=logging.WARNING):
             df = read_eph_table(
                 raw_txt,
                 schema=HOGAR_SCHEMA,
@@ -130,7 +136,7 @@ class TestSafeReadingAndMixedTypes(unittest.TestCase):
                 "ABC1;4;2\n"
             ).encode("utf-8")
         )
-        with self.assertLogs("src.quality", level=logging.WARNING):
+        with self.assertLogs("eph_database.data.quality", level=logging.WARNING):
             df = read_eph_table(
                 raw_txt,
                 schema=HOGAR_SCHEMA,
@@ -149,7 +155,7 @@ class TestSafeReadingAndMixedTypes(unittest.TestCase):
                 "ABC1;1;33\n"
             ).encode("utf-8")
         )
-        with self.assertLogs("src.quality", level=logging.WARNING):
+        with self.assertLogs("eph_database.data.quality", level=logging.WARNING):
             df = read_eph_table(
                 raw_txt,
                 schema=HOGAR_SCHEMA,
@@ -196,7 +202,7 @@ class TestAlignAndConcat(unittest.TestCase):
             }
         )
 
-        with self.assertLogs("src.merge", level=logging.WARNING):
+        with self.assertLogs("eph_database.data.merge", level=logging.WARNING):
             merged = align_and_concat(old_df, new_df, schema=HOGAR_SCHEMA)
 
         self.assertEqual(merged.schema["IX_TOT"], pl.Int8)
@@ -389,7 +395,7 @@ class TestParquetSerialization(unittest.TestCase):
             pq_path = Path(tmpdir) / "hogar_data.parquet"
             saved = save_dataframe_as_parquet(df, pq_path)
             self.assertEqual(saved, pq_path)
-            with self.assertLogs("src.merge", level=logging.WARNING):
+            with self.assertLogs("eph_database.data.merge", level=logging.WARNING):
                 restored = read_release_parquet(pq_path, schema=HOGAR_SCHEMA)
             self.assertEqual(restored.schema["ANO4"], pl.Int16)
             self.assertEqual(restored.schema["ITF"], pl.Int64)
@@ -430,6 +436,173 @@ class TestParquetSerialization(unittest.TestCase):
         self.assertEqual(merged["CODUSU"].to_list(), ["H1", "H2_NEW", "H3"])
         self.assertEqual(merged["TRIMESTRE"].to_list(), [1, 2, 3])
         self.assertEqual(merged["ITF"].to_list(), [100, 999, 300])
+
+
+class TestExpandedQualityGatesAndConcat(unittest.TestCase):
+    def test_concat_aligned_merges_multiple_frames_with_schema_evolution(self):
+        df1 = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "ANO4": pl.Series([2023], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([3], dtype=pl.Int8),
+                "V2_M": pl.Series([100], dtype=pl.Int64),
+            }
+        )
+        df2 = pl.DataFrame(
+            {
+                "CODUSU": ["H2"],
+                "ANO4": pl.Series([2023], dtype=pl.Int64),
+                "TRIMESTRE": pl.Series([4], dtype=pl.Int8),
+                "V2_01_M": pl.Series([200], dtype=pl.Int64),
+            }
+        )
+        df3 = pl.DataFrame(
+            {
+                "V2_01_M": pl.Series([300], dtype=pl.Int64),
+                "TRIMESTRE": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024], dtype=pl.Int16),
+                "CODUSU": ["H3"],
+            }
+        )
+        with self.assertLogs("eph_database.data.merge", level=logging.WARNING):
+            merged = concat_aligned([df1, df2, df3], schema=INDIVIDUAL_SCHEMA)
+
+        self.assertEqual(merged.height, 3)
+        self.assertEqual(merged.schema["ANO4"], pl.Int16)
+        self.assertEqual(merged["CODUSU"].to_list(), ["H1", "H2", "H3"])
+        self.assertEqual(merged["V2_M"].to_list(), [100, None, None])
+        self.assertEqual(merged["V2_01_M"].to_list(), [None, 200, 300])
+
+    def test_validate_new_table_checks_min_rows_key_nulls_and_weights(self):
+        bad_df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", None],
+                "NRO_HOGAR": pl.Series([1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2025, 2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4, 4], dtype=pl.Int8),
+                "PONDERA": pl.Series([-5, 0], dtype=pl.Int32),
+            }
+        )
+        report = validate_new_table(
+            bad_df,
+            dataset="hogar",
+            expected_quarter=Quarter.parse("25-4T"),
+            min_rows=10,
+        )
+        self.assertFalse(report.passed)
+        joined = "\n".join(report.errors)
+        self.assertIn("below minimum plausible threshold of 10", joined)
+        self.assertIn("Required key column 'CODUSU'", joined)
+        self.assertIn("negative value(s)", joined)
+        self.assertIn("has no positive values", joined)
+
+    def test_validate_quarter_pair_checks_row_ratio_and_orphans(self):
+        q = Quarter.parse("25-4T")
+        hogar = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2"],
+                "NRO_HOGAR": pl.Series([1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2025, 2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4, 4], dtype=pl.Int8),
+            }
+        )
+        clean_ind = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H1", "H2"],
+                "NRO_HOGAR": pl.Series([1, 1, 1], dtype=pl.Int8),
+                "COMPONENTE": pl.Series([1, 2, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2025, 2025, 2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4, 4, 4], dtype=pl.Int8),
+            }
+        )
+        ok_report = validate_quarter_pair(hogar, clean_ind, quarter=q)
+        self.assertTrue(ok_report.passed)
+        self.assertEqual(ok_report.warnings, [])
+
+        # High orphan ratio fails
+        orphan_ind = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "ORPHAN1", "ORPHAN2"],
+                "NRO_HOGAR": pl.Series([1, 1, 1], dtype=pl.Int8),
+                "COMPONENTE": pl.Series([1, 1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2025, 2025, 2025], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([4, 4, 4], dtype=pl.Int8),
+            }
+        )
+        fail_report = validate_quarter_pair(
+            hogar, orphan_ind, quarter=q, max_orphan_ratio=0.05
+        )
+        self.assertFalse(fail_report.passed)
+        self.assertIn("referential integrity failed", fail_report.errors[0])
+
+        # Low orphan ratio below threshold warns without failing
+        warn_report = validate_quarter_pair(
+            hogar, orphan_ind, quarter=q, max_orphan_ratio=0.80
+        )
+        self.assertTrue(warn_report.passed)
+        self.assertEqual(len(warn_report.warnings), 1)
+
+        # Fewer individuals than households fails
+        too_few_ind = clean_ind.head(1)
+        ratio_fail = validate_quarter_pair(hogar, too_few_ind, quarter=q)
+        self.assertFalse(ratio_fail.passed)
+        self.assertIn("fewer rows than hogar", ratio_fail.errors[0])
+
+    def test_validate_merged_dataset_checks_accounting_and_quarters(self):
+        merged = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2"],
+                "ANO4": pl.Series([2024, 2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1, 2], dtype=pl.Int8),
+            }
+        )
+        ok = validate_merged_dataset(
+            merged,
+            dataset="hogar",
+            expected_quarters=["24-1T", "24-2T"],
+            expected_row_count=2,
+        )
+        self.assertTrue(ok.passed)
+
+        bad = validate_merged_dataset(
+            merged,
+            dataset="hogar",
+            expected_quarters=["24-1T", "24-3T"],
+            expected_row_count=5,
+        )
+        self.assertFalse(bad.passed)
+        joined = "\n".join(bad.errors)
+        self.assertIn("row count mismatch", joined)
+        self.assertIn("missing expected quarter(s): ['24-3T']", joined)
+        self.assertIn("unexpected quarter(s): ['24-2T']", joined)
+
+    def test_verify_parquet_file_passes_and_detects_mismatches(self):
+        df = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2"],
+                "ANO4": pl.Series([2025, 2025], dtype=pl.Int16),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pq_path = Path(tmpdir) / "hogar.parquet"
+            save_dataframe_as_parquet(df, pq_path)
+
+            verify_parquet_file(
+                pq_path, expected_rows=2, expected_columns=["CODUSU", "ANO4"]
+            )
+
+            with self.assertRaises(QualityCheckError):
+                verify_parquet_file(pq_path, expected_rows=3)
+
+            with self.assertRaises(QualityCheckError):
+                verify_parquet_file(
+                    pq_path, expected_rows=2, expected_columns=["CODUSU"]
+                )
+
+            corrupt_path = Path(tmpdir) / "corrupt.parquet"
+            corrupt_path.write_bytes(b"not-a-parquet-file")
+            with self.assertRaises(QualityCheckError):
+                verify_parquet_file(corrupt_path, expected_rows=2)
 
 
 if __name__ == "__main__":

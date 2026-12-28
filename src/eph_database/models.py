@@ -258,6 +258,9 @@ class PipelineConfig:
     individual_parquet: Path = Path("individual_data.parquet")
     checksums_file: Path = Path("SHA256SUMS.txt")
     metadata_file: Path = Path("metadata.json")
+    min_hogar_rows: int = 5_000
+    min_individual_rows: int = 10_000
+    max_orphan_ratio: float = 0.01
 
 
 @dataclass

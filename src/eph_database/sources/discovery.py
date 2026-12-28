@@ -20,7 +20,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import requests
 
-from src.models import (
+from eph_database.models import (
     INDEC_BASES_PARTIAL_URL,
     INDEC_BASES_SHELL_URL,
     INDEC_SITE_URL,
@@ -607,3 +607,26 @@ def find_new_quarters(
         use_catalog=use_catalog,
     )
     return result.urls
+
+
+def build_quarter_urls(
+    last_quarter: Quarter | str,
+    start_quarter: Quarter | str = "16-2T",
+    *,
+    use_catalog: bool = True,
+    session: requests.Session | None = None,
+) -> dict[Quarter, str]:
+    """Build chronological INDEC TXT ZIP URLs for a historical range."""
+    start = (
+        start_quarter
+        if isinstance(start_quarter, Quarter)
+        else Quarter.parse(start_quarter)
+    )
+    end = (
+        last_quarter
+        if isinstance(last_quarter, Quarter)
+        else Quarter.parse(last_quarter)
+    )
+    quarters = start.range_to(end)
+    catalog = fetch_indec_catalog_urls(session=session) if use_catalog else {}
+    return {q: catalog.get(q, q.indec_url()) for q in quarters}

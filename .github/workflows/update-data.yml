@@ -52,13 +52,13 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: '3.14'
 
-      - name: Install dependencies
+      - name: Install package
         run: |
           set -o pipefail
           python -m pip install --upgrade pip 2>&1 | tee /tmp/pipeline.log
-          pip install --prefer-binary polars requests 2>&1 | tee -a /tmp/pipeline.log
+          pip install --prefer-binary . 2>&1 | tee -a /tmp/pipeline.log
 
       - name: Run data update pipeline
         env:
@@ -72,9 +72,8 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -o pipefail
-          ARGS=()
           if [ "$INPUT_REBUILD" = "true" ]; then
-            ARGS+=(--rebuild)
+            ARGS=(rebuild)
             if [ -n "$INPUT_START_QUARTER" ]; then
               ARGS+=(--start-quarter "$INPUT_START_QUARTER")
             fi
@@ -84,8 +83,11 @@ jobs:
             if [ -n "$INPUT_TAG" ]; then
               ARGS+=(--tag "$INPUT_TAG")
             fi
-          elif [ "$INPUT_SKIP_REVISION_CHECK" = "true" ]; then
-            ARGS+=(--skip-revision-check)
+          else
+            ARGS=(update)
+            if [ "$INPUT_SKIP_REVISION_CHECK" = "true" ]; then
+              ARGS+=(--skip-revision-check)
+            fi
           fi
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
@@ -93,7 +95,7 @@ jobs:
           if [ "$INPUT_DRAFT" = "true" ]; then
             ARGS+=(--draft)
           fi
-          python main.py "${ARGS[@]}" 2>&1 | tee /tmp/pipeline.log
+          eph-db "${ARGS[@]}" 2>&1 | tee /tmp/pipeline.log
 
       - name: Commit and push updated state
         id: commit_state
@@ -144,7 +146,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 -m src.alerts recover \
+          PYTHONPATH=src python3 -m eph_database.github.alerts recover \
             --repo "$GITHUB_REPOSITORY" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
@@ -153,7 +155,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 -m src.alerts failure \
+          PYTHONPATH=src python3 -m eph_database.github.alerts failure \
             --repo "$GITHUB_REPOSITORY" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --log-file /tmp/pipeline.log

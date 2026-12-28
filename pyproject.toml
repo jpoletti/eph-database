@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eph-database"
+version = "0.2.0"
+description = "Automated pipeline maintaining Argentina's INDEC EPH microdata as GitHub Releases."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.14"
+dependencies = [
+    "polars>=1.0,<3",
+    "requests>=2.31,<3",
+]
+
+[project.optional-dependencies]
+progress = [
+    "tqdm>=4.66,<5",
+]
+dev = [
+    "pytest>=8,<10",
+    "ruff>=0.8,<1",
+]
+
+[project.scripts]
+eph-db = "eph_database.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP"]
+ignore = [
+    "E501",  # Line length is enforced organically; long URLs/messages are kept readable
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["eph_database"]
+force-sort-within-sections = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -7,7 +7,7 @@ or ``pip install`` fails, without relying on external Node.js GitHub Actions.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -232,7 +232,7 @@ def report_scheduled_failure(
     request_fn=_api_request,
 ) -> dict[str, Any]:
     """Open a new failure issue or update the existing open one in place."""
-    timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    timestamp = (now or datetime.now(UTC)).astimezone(UTC)
     timestamp_utc = timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
     log_tail = read_log_tail(log_path)
 
@@ -308,7 +308,7 @@ def close_failure_issues_on_recovery(
     if not open_issues:
         return []
 
-    timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    timestamp = (now or datetime.now(UTC)).astimezone(UTC)
     timestamp_utc = timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
     closed_numbers: list[int] = []
 

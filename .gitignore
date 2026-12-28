@@ -2,9 +2,15 @@ data
 .vscode
 .ipynb_checkpoints
 __pycache__
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
 hogar_data.zip
 individual_data.zip
 hogar_data.parquet
 individual_data.parquet
 SHA256SUMS.txt
 metadata.json
+

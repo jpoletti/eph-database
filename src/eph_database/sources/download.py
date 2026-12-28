@@ -13,8 +13,8 @@ import zipfile
 
 import requests
 
-from src.discovery import DEFAULT_HEADERS, _is_zip_response
-from src.models import Quarter
+from eph_database.models import Quarter
+from eph_database.sources.discovery import DEFAULT_HEADERS, _is_zip_response
 
 logger = logging.getLogger(__name__)
 

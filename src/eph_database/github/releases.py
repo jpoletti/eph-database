@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 import hashlib
 import io
 import json
@@ -13,8 +13,8 @@ import time
 
 import requests
 
-from src.http import DEFAULT_RETRY_STATUS_CODES, build_http_session
-from src.models import (
+from eph_database.http import DEFAULT_RETRY_STATUS_CODES, build_http_session
+from eph_database.models import (
     DatasetSummary,
     DiscoveredQuarter,
     QualityReport,
@@ -119,7 +119,7 @@ def build_release_metadata(
     is_rebuild: bool = False,
 ) -> dict[str, object]:
     """Build a structured, JSON-serializable metadata payload for a release."""
-    timestamp = (generated_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    timestamp = (generated_at or datetime.now(UTC)).astimezone(UTC)
     added = sorted(set(new_quarters or []))
     revised = sorted(set(revised_quarters or []))
 
@@ -189,7 +189,7 @@ def build_rebuild_release_tag(
     """
     if tag_override:
         return tag_override.strip()
-    stamp = (as_of or datetime.now(timezone.utc).date()).strftime("%Y%m%d")
+    stamp = (as_of or datetime.now(UTC).date()).strftime("%Y%m%d")
     return f"{latest_quarter.code}-{stamp}"
 
 
@@ -209,7 +209,7 @@ def build_release_tag(
     """
     if has_new_quarters or not revised_quarters:
         return latest_quarter.code
-    stamp = (as_of or datetime.now(timezone.utc).date()).strftime("%Y%m%d")
+    stamp = (as_of or datetime.now(UTC).date()).strftime("%Y%m%d")
     return f"{latest_quarter.code}-{stamp}"
 
 

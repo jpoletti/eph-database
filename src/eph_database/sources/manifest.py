@@ -11,16 +11,19 @@ import time
 
 import requests
 
-from src.backfill import build_quarter_urls
-from src.discovery import DEFAULT_HEADERS, _is_zip_response
-from src.download import extract_txt_from_zip
-from src.http import build_http_session
-from src.models import (
+from eph_database.http import build_http_session
+from eph_database.models import (
     Quarter,
     QuarterFingerprint,
     RevisedQuarter,
     RevisionCheckResult,
 )
+from eph_database.sources.discovery import (
+    DEFAULT_HEADERS,
+    _is_zip_response,
+    build_quarter_urls,
+)
+from eph_database.sources.download import extract_txt_from_zip
 
 logger = logging.getLogger(__name__)
 
