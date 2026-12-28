@@ -2,13 +2,48 @@ name: Update Data
 on:
   schedule:
     - cron: '0 3 * * 1-5'  # Run at 3am UTC Monday-Friday
-  workflow_dispatch:  # Allow manual triggering
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run without uploading a release or committing state'
+        type: boolean
+        default: false
+      draft:
+        description: 'Publish as a draft release without updating state'
+        type: boolean
+        default: false
+      skip_revision_check:
+        description: 'Skip checking historical quarters for INDEC revisions'
+        type: boolean
+        default: false
+      rebuild:
+        description: 'Rebuild full database from INDEC ZIPs instead of incremental update'
+        type: boolean
+        default: false
+      start_quarter:
+        description: 'Start quarter for full rebuild (e.g. 16-2T)'
+        type: string
+        default: '16-2T'
+      end_quarter:
+        description: 'Optional end quarter for full rebuild (defaults to last_known_quarter.txt)'
+        type: string
+        default: ''
+      tag:
+        description: 'Optional release tag override for full rebuild'
+        type: string
+        default: ''
+
+concurrency:
+  group: eph-update-data
+  cancel-in-progress: false
 
 jobs:
   update-data:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write  # Needed for git push and GitHub Releases API
+      issues: write    # Needed for deduped scheduled failure alerts & auto-close on recovery
 
     steps:
       - name: Checkout repository
@@ -17,24 +52,108 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.12'
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install polars requests
+          set -o pipefail
+          python -m pip install --upgrade pip 2>&1 | tee /tmp/pipeline.log
+          pip install --prefer-binary polars requests 2>&1 | tee -a /tmp/pipeline.log
 
       - name: Run data update pipeline
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python main.py
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_SKIP_REVISION_CHECK: ${{ inputs.skip_revision_check }}
+          INPUT_REBUILD: ${{ inputs.rebuild }}
+          INPUT_START_QUARTER: ${{ inputs.start_quarter }}
+          INPUT_END_QUARTER: ${{ inputs.end_quarter }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -o pipefail
+          ARGS=()
+          if [ "$INPUT_REBUILD" = "true" ]; then
+            ARGS+=(--rebuild)
+            if [ -n "$INPUT_START_QUARTER" ]; then
+              ARGS+=(--start-quarter "$INPUT_START_QUARTER")
+            fi
+            if [ -n "$INPUT_END_QUARTER" ]; then
+              ARGS+=(--end-quarter "$INPUT_END_QUARTER")
+            fi
+            if [ -n "$INPUT_TAG" ]; then
+              ARGS+=(--tag "$INPUT_TAG")
+            fi
+          elif [ "$INPUT_SKIP_REVISION_CHECK" = "true" ]; then
+            ARGS+=(--skip-revision-check)
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "$INPUT_DRAFT" = "true" ]; then
+            ARGS+=(--draft)
+          fi
+          python main.py "${ARGS[@]}" 2>&1 | tee /tmp/pipeline.log
 
       - name: Commit and push updated state
-        if: success()
+        id: commit_state
+        if: success() && (github.event_name != 'workflow_dispatch' || (inputs.dry_run != true && inputs.draft != true))
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add last_known_quarter.txt quarters_manifest.json
-          git diff --cached --quiet || \
-            (git commit -m "Update EPH state (latest: $(cat last_known_quarter.txt))" && \
-             git push)
+          if git diff --cached --quiet; then
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "Update EPH state (latest: $(cat last_known_quarter.txt))"
+          for attempt in 1 2 3; do
+            git pull --rebase --autostash origin main
+            if git push; then
+              echo "committed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "git push failed on attempt ${attempt}; retrying after rebase..."
+            sleep 2
+          done
+          echo "Failed to push updated state after 3 attempts." | tee -a /tmp/pipeline.log >&2
+          exit 1
+
+      - name: Keep scheduled workflow active (50-day keepalive)
+        if: success() && github.event_name == 'schedule' && steps.commit_state.outputs.committed != 'true'
+        run: |
+          LAST_COMMIT_TS=$(git log -1 --format=%ct)
+          NOW_TS=$(date -u +%s)
+          AGE_DAYS=$(( (NOW_TS - LAST_COMMIT_TS) / 86400 ))
+          echo "Latest commit is ${AGE_DAYS} day(s) old."
+          if [ "$AGE_DAYS" -lt 50 ]; then
+            echo "Under 50-day threshold; no keepalive commit needed."
+            exit 0
+          fi
+
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git pull --rebase --autostash origin main
+          git commit --allow-empty -m "chore: keep scheduled workflow active"
+          git push
+          echo "- **Cron keepalive**: Pushed empty commit (previous commit was ${AGE_DAYS} days old) to prevent GitHub's 60-day schedule auto-disable." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Auto-close failure issue on recovery
+        if: success() && github.event_name == 'schedule'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -m src.alerts recover \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+      - name: Report scheduled failure to GitHub Issue
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -m src.alerts failure \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --log-file /tmp/pipeline.log

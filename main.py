@@ -28,6 +28,7 @@ from src.download import (
     extract_new_zips,
     extract_release_csv,
 )
+from src.http import build_http_session
 from src.manifest import (
     check_for_revisions,
     fetch_zip_with_fingerprint,
@@ -64,6 +65,8 @@ from src.releases import (
     build_release_notes,
     build_release_tag,
     publish_release,
+    resolve_available_release_tag,
+    resolve_github_token,
     write_release_metadata,
     write_sha256sums,
 )
@@ -408,7 +411,7 @@ def run_pipeline(
             cfg.manifest_file,
         )
 
-    with requests.Session() as session:
+    with build_http_session() as session:
         discovery = discover_new_quarters(
             last_known,
             n_quarters=cfg.lookahead_quarters,
@@ -476,6 +479,9 @@ def run_pipeline(
         new_quarters = list(new_quarter_urls.keys())
         revised_quarters = sorted(revised_map.keys())
         target_latest = max([last_known, *new_quarters])
+
+        if not dry_run and not skip_upload:
+            resolve_github_token()
 
         if new_quarters:
             logger.info(
@@ -639,6 +645,15 @@ def run_pipeline(
             has_new_quarters=bool(new_quarters),
             revised_quarters=revised_quarters,
         )
+        if (
+            not new_quarters
+            and revised_quarters
+            and not dry_run
+            and not skip_upload
+        ):
+            release_tag = resolve_available_release_tag(
+                cfg.repo, release_tag, session=session
+            )
         updated_manifest = {**manifest, **updated_fingerprints}
         all_asset_paths, asset_infos = _write_release_artifacts(
             cfg,
@@ -721,6 +736,9 @@ def run_rebuild(
     cfg = config or PipelineConfig()
     persist_state = not dry_run and not draft and not skip_upload
 
+    if not dry_run and not skip_upload:
+        resolve_github_token()
+
     start_q = (
         start_quarter
         if isinstance(start_quarter, Quarter)
@@ -737,7 +755,7 @@ def run_rebuild(
 
     logger.info("Rebuilding EPH database from %s through %s", start_q.code, end_q.code)
 
-    with requests.Session() as session:
+    with build_http_session() as session:
         quarter_urls = build_quarter_urls(
             end_q,
             start_quarter=start_q,
@@ -808,6 +826,10 @@ def run_rebuild(
 
         reports = [*hogar_reports, *ind_reports]
         release_tag = build_rebuild_release_tag(end_q, tag_override=tag_override)
+        if not tag_override and not dry_run and not skip_upload:
+            release_tag = resolve_available_release_tag(
+                cfg.repo, release_tag, session=session
+            )
         all_asset_paths, asset_infos = _write_release_artifacts(
             cfg,
             tag=release_tag,

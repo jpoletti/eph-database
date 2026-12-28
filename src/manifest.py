@@ -14,6 +14,7 @@ import requests
 from src.backfill import build_quarter_urls
 from src.discovery import DEFAULT_HEADERS, _is_zip_response
 from src.download import extract_txt_from_zip
+from src.http import build_http_session
 from src.models import (
     Quarter,
     QuarterFingerprint,
@@ -295,7 +296,7 @@ def check_for_revisions(
         return result
 
     own_session = session is None
-    client = session or requests.Session()
+    client = session or build_http_session()
     catalog_map = catalog or {}
 
     try:
@@ -432,7 +433,7 @@ def populate_manifest(
     immediately so peak RAM stays around one ZIP (~3 MB).
     """
     own_session = session is None
-    client = session or requests.Session()
+    client = session or build_http_session()
     try:
         quarter_urls = build_quarter_urls(
             end_quarter,

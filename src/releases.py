@@ -9,9 +9,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import time
 
 import requests
 
+from src.http import DEFAULT_RETRY_STATUS_CODES, build_http_session
 from src.models import (
     DatasetSummary,
     DiscoveredQuarter,
@@ -337,7 +339,8 @@ def build_initial_release_notes(
     return "\n".join(lines)
 
 
-def _resolve_token(token: str | None) -> str:
+def resolve_github_token(token: str | None = None) -> str:
+    """Resolve a GitHub token from ``token``, ``GITHUB_TOKEN``, or ``GH_TOKEN``."""
     resolved = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if not resolved:
         raise RuntimeError(
@@ -347,9 +350,256 @@ def _resolve_token(token: str | None) -> str:
     return resolved
 
 
+_resolve_token = resolve_github_token
+
+
+def _github_api_headers(auth_token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {auth_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def resolve_available_release_tag(
+    repo: str,
+    base_tag: str,
+    *,
+    token: str | None = None,
+    session: requests.Session | None = None,
+    timeout: int = 30,
+    max_attempts: int = 20,
+) -> str:
+    """Return ``base_tag`` or a numeric suffix (``-2``, ``-3``, ...) not yet used on GitHub.
+
+    Prevents same-day tag collisions when multiple revision or rebuild releases
+    are cut on the same UTC date.
+    """
+    auth_token = resolve_github_token(token)
+    api_headers = _github_api_headers(auth_token)
+    own_session = session is None
+    client = session or build_http_session()
+    try:
+        for attempt in range(1, max_attempts + 1):
+            candidate = base_tag if attempt == 1 else f"{base_tag}-{attempt}"
+            url = f"{GITHUB_API_URL}/repos/{repo}/releases/tags/{candidate}"
+            resp = client.get(url, headers=api_headers, timeout=timeout)
+            if resp.status_code == 404:
+                if candidate != base_tag:
+                    logger.info(
+                        "Release tag '%s' already exists on %s; using '%s'.",
+                        base_tag,
+                        repo,
+                        candidate,
+                    )
+                return candidate
+            if resp.status_code == 200:
+                continue
+            raise RuntimeError(
+                f"Failed to check availability of release tag '{candidate}': "
+                f"HTTP {resp.status_code} - {resp.text}"
+            )
+    finally:
+        if own_session:
+            client.close()
+
+    raise RuntimeError(
+        f"Could not find an unused release tag derived from '{base_tag}' "
+        f"after {max_attempts} attempts."
+    )
+
+
 def _strip_upload_template(upload_url: str) -> str:
     """Convert GitHub's RFC 6570 upload_url template into a plain URL."""
     return upload_url.split("{", 1)[0]
+
+
+def _delete_stale_draft_asset(
+    client: requests.Session,
+    *,
+    repo: str,
+    release_id: int | str,
+    asset_name: str,
+    api_headers: dict[str, str],
+    timeout: int,
+) -> bool:
+    """Best-effort removal of a partial/conflicting asset on a draft release."""
+    assets_url = f"{GITHUB_API_URL}/repos/{repo}/releases/{release_id}/assets"
+    try:
+        resp = client.get(assets_url, headers=api_headers, timeout=timeout)
+        if resp.status_code != 200:
+            return False
+        assets = resp.json()
+        if not isinstance(assets, list):
+            return False
+        deleted = False
+        for item in assets:
+            if isinstance(item, dict) and item.get("name") == asset_name and item.get("id"):
+                del_url = f"{GITHUB_API_URL}/repos/{repo}/releases/assets/{item['id']}"
+                del_resp = client.delete(del_url, headers=api_headers, timeout=timeout)
+                if del_resp.status_code in (200, 204):
+                    logger.info(
+                        "Deleted stale partial asset '%s' (id=%s) before retry.",
+                        asset_name,
+                        item["id"],
+                    )
+                    deleted = True
+        return deleted
+    except Exception as exc:
+        logger.warning(
+            "Failed to clean up stale asset '%s' on draft release %s: %s",
+            asset_name,
+            release_id,
+            exc,
+        )
+        return False
+
+
+def _delete_draft_release(
+    client: requests.Session,
+    *,
+    repo: str,
+    release_id: int | str,
+    api_headers: dict[str, str],
+    timeout: int,
+) -> None:
+    """Best-effort cleanup of an incomplete draft release after an upload failure."""
+    delete_url = f"{GITHUB_API_URL}/repos/{repo}/releases/{release_id}"
+    try:
+        resp = client.delete(delete_url, headers=api_headers, timeout=timeout)
+        if resp.status_code in (200, 204):
+            logger.info(
+                "Cleaned up incomplete draft release id=%s on %s.",
+                release_id,
+                repo,
+            )
+        else:
+            logger.warning(
+                "Could not delete incomplete draft release id=%s on %s: HTTP %s",
+                release_id,
+                repo,
+                resp.status_code,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Could not delete incomplete draft release id=%s on %s: %s",
+            release_id,
+            repo,
+            exc,
+        )
+
+
+def _upload_single_asset(
+    client: requests.Session,
+    *,
+    repo: str,
+    release_id: int | str | None,
+    upload_base: str,
+    asset_name: str,
+    api_headers: dict[str, str],
+    asset_path: Path | None = None,
+    asset_buffer: bytes | bytearray | io.BytesIO | None = None,
+    timeout: int = 120,
+    max_retries: int = 3,
+    retry_backoff: float = 1.0,
+) -> None:
+    """Upload one release asset with retries, stream rewind, and 422 cleanup."""
+    upload_headers = {
+        **api_headers,
+        "Content-Type": guess_asset_content_type(asset_name),
+    }
+    attempts = max(1, max_retries + 1)
+    last_error: Exception | None = None
+
+    for attempt in range(attempts):
+        try:
+            if asset_path is not None:
+                with asset_path.open("rb") as fh:
+                    upload_resp = client.post(
+                        upload_base,
+                        params={"name": asset_name},
+                        headers=upload_headers,
+                        data=fh,
+                        timeout=timeout,
+                    )
+            else:
+                if isinstance(asset_buffer, io.BytesIO):
+                    asset_buffer.seek(0)
+                try:
+                    upload_resp = client.post(
+                        upload_base,
+                        params={"name": asset_name},
+                        headers=upload_headers,
+                        data=asset_buffer,
+                        timeout=timeout,
+                    )
+                finally:
+                    if isinstance(asset_buffer, io.BytesIO):
+                        asset_buffer.seek(0)
+        except requests.exceptions.RequestException as exc:
+            last_error = exc
+            if attempt < attempts - 1:
+                wait = retry_backoff * (2**attempt)
+                logger.warning(
+                    "Upload of '%s' failed (%s); retrying in %.1fs (%d/%d).",
+                    asset_name,
+                    exc,
+                    wait,
+                    attempt + 1,
+                    attempts - 1,
+                )
+                if wait > 0:
+                    time.sleep(wait)
+                continue
+            raise RuntimeError(
+                f"Failed to upload asset '{asset_name}' after {attempts} attempt(s): {exc}"
+            ) from exc
+
+        if upload_resp.status_code in (200, 201):
+            return
+
+        if (
+            upload_resp.status_code == 422
+            and attempt > 0
+            and release_id is not None
+            and attempt < attempts - 1
+            and _delete_stale_draft_asset(
+                client,
+                repo=repo,
+                release_id=release_id,
+                asset_name=asset_name,
+                api_headers=api_headers,
+                timeout=timeout,
+            )
+        ):
+            continue
+
+        if (
+            upload_resp.status_code in DEFAULT_RETRY_STATUS_CODES
+            and attempt < attempts - 1
+        ):
+            wait = retry_backoff * (2**attempt)
+            logger.warning(
+                "Upload of '%s' returned HTTP %s; retrying in %.1fs (%d/%d).",
+                asset_name,
+                upload_resp.status_code,
+                wait,
+                attempt + 1,
+                attempts - 1,
+            )
+            if wait > 0:
+                time.sleep(wait)
+            continue
+
+        raise RuntimeError(
+            f"Failed to upload asset '{asset_name}': "
+            f"HTTP {upload_resp.status_code} - {upload_resp.text}"
+        )
+
+    if last_error is not None:
+        raise RuntimeError(
+            f"Failed to upload asset '{asset_name}': {last_error}"
+        ) from last_error
 
 
 def publish_release(
@@ -366,8 +616,16 @@ def publish_release(
     dry_run: bool = False,
     session: requests.Session | None = None,
     timeout: int = 120,
+    upload_retries: int = 3,
+    retry_backoff: float = 1.0,
 ) -> dict:
-    """Create a GitHub Release and upload the given ZIP assets.
+    """Create a GitHub Release atomically (draft -> upload all -> publish).
+
+    Always creates the release initially as a draft so that a mid-upload
+    failure can never leave a half-uploaded release published as ``latest``.
+    If an upload fails after retries, the incomplete draft is deleted on a
+    best-effort basis. Once all assets upload cleanly, non-draft releases are
+    published via ``PATCH``.
 
     Assets may be supplied as local file paths (``asset_paths``), in-memory
     buffers (``asset_buffers`` mapping ``asset_name -> bytes | io.BytesIO``),
@@ -382,12 +640,14 @@ def publish_release(
         notes: Release description body (Markdown).
         token: GitHub PAT / Actions token. Falls back to ``GITHUB_TOKEN`` or
             ``GH_TOKEN`` environment variables.
-        draft: If True, create the release as a draft (handy for manual testing).
+        draft: If True, keep the release as a draft (handy for manual testing).
         make_latest: Mark the created release as the repository's latest.
         dry_run: Validate assets and log the planned release without making any
             GitHub API requests.
         session: Optional ``requests.Session`` for connection reuse or testing.
         timeout: HTTP timeout in seconds.
+        upload_retries: Retry attempts per asset on transient upload errors.
+        retry_backoff: Base backoff seconds between asset upload retries.
 
     Returns:
         Dictionary with release metadata and uploaded asset names.
@@ -431,12 +691,13 @@ def publish_release(
         asset_names.append(asset_name)
 
     release_title = title or f"EPH Data {tag}"
-    payload = {
+    final_make_latest = "true" if (make_latest and not draft) else "false"
+    planned_payload = {
         "tag_name": tag,
         "name": release_title,
         "body": notes,
         "draft": draft,
-        "make_latest": "true" if (make_latest and not draft) else "false",
+        "make_latest": final_make_latest,
     }
 
     if dry_run:
@@ -452,88 +713,127 @@ def publish_release(
         return {
             "dry_run": True,
             "repo": repo,
-            "payload": payload,
+            "payload": planned_payload,
             "assets": asset_names,
         }
 
-    auth_token = _resolve_token(token)
-    client = session or requests
-    api_headers = {
-        "Authorization": f"Bearer {auth_token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
+    auth_token = resolve_github_token(token)
+    api_headers = _github_api_headers(auth_token)
+    own_session = session is None
+    client = session or build_http_session()
 
-    create_url = f"{GITHUB_API_URL}/repos/{repo}/releases"
-    logger.info("Creating GitHub release '%s' (tag=%s) on %s", release_title, tag, repo)
-    response = client.post(
-        create_url,
-        json=payload,
-        headers=api_headers,
-        timeout=timeout,
-    )
-    if response.status_code not in (200, 201):
-        raise RuntimeError(
-            f"Failed to create GitHub release '{tag}': "
-            f"HTTP {response.status_code} - {response.text}"
+    try:
+        create_url = f"{GITHUB_API_URL}/repos/{repo}/releases"
+        draft_payload = {
+            "tag_name": tag,
+            "name": release_title,
+            "body": notes,
+            "draft": True,
+            "make_latest": "false",
+        }
+        logger.info(
+            "Creating draft GitHub release '%s' (tag=%s) on %s",
+            release_title,
+            tag,
+            repo,
         )
-
-    release_data = response.json()
-    upload_base = _strip_upload_template(release_data["upload_url"])
-    uploaded_assets: list[str] = []
-
-    for asset_path in paths:
-        logger.info("Uploading release asset %s", asset_path.name)
-        upload_headers = {
-            **api_headers,
-            "Content-Type": guess_asset_content_type(asset_path.name),
-        }
-        with asset_path.open("rb") as fh:
-            upload_resp = client.post(
-                upload_base,
-                params={"name": asset_path.name},
-                headers=upload_headers,
-                data=fh,
-                timeout=timeout,
-            )
-        if upload_resp.status_code not in (200, 201):
+        response = client.post(
+            create_url,
+            json=draft_payload,
+            headers=api_headers,
+            timeout=timeout,
+        )
+        if response.status_code not in (200, 201):
             raise RuntimeError(
-                f"Failed to upload asset '{asset_path.name}': "
-                f"HTTP {upload_resp.status_code} - {upload_resp.text}"
+                f"Failed to create GitHub release '{tag}': "
+                f"HTTP {response.status_code} - {response.text}"
             )
-        uploaded_assets.append(asset_path.name)
 
-    for asset_name, buf in buffers.items():
-        logger.info("Uploading in-memory release asset %s", asset_name)
-        upload_headers = {
-            **api_headers,
-            "Content-Type": guess_asset_content_type(asset_name),
-        }
-        if isinstance(buf, io.BytesIO):
-            buf.seek(0)
+        release_data = response.json()
+        release_id = release_data.get("id")
+        upload_base = _strip_upload_template(release_data["upload_url"])
+        uploaded_assets: list[str] = []
+
         try:
-            upload_resp = client.post(
-                upload_base,
-                params={"name": asset_name},
-                headers=upload_headers,
-                data=buf,
+            for asset_path in paths:
+                logger.info("Uploading release asset %s", asset_path.name)
+                _upload_single_asset(
+                    client,
+                    repo=repo,
+                    release_id=release_id,
+                    upload_base=upload_base,
+                    asset_name=asset_path.name,
+                    api_headers=api_headers,
+                    asset_path=asset_path,
+                    timeout=timeout,
+                    max_retries=upload_retries,
+                    retry_backoff=retry_backoff,
+                )
+                uploaded_assets.append(asset_path.name)
+
+            for asset_name, buf in buffers.items():
+                logger.info("Uploading in-memory release asset %s", asset_name)
+                _upload_single_asset(
+                    client,
+                    repo=repo,
+                    release_id=release_id,
+                    upload_base=upload_base,
+                    asset_name=asset_name,
+                    api_headers=api_headers,
+                    asset_buffer=buf,
+                    timeout=timeout,
+                    max_retries=upload_retries,
+                    retry_backoff=retry_backoff,
+                )
+                uploaded_assets.append(asset_name)
+        except Exception:
+            if release_id is not None:
+                _delete_draft_release(
+                    client,
+                    repo=repo,
+                    release_id=release_id,
+                    api_headers=api_headers,
+                    timeout=timeout,
+                )
+            raise
+
+        if not draft:
+            if release_id is None:
+                raise RuntimeError(
+                    f"GitHub release creation response for '{tag}' omitted 'id'; "
+                    "cannot publish draft."
+                )
+            publish_url = f"{GITHUB_API_URL}/repos/{repo}/releases/{release_id}"
+            logger.info(
+                "Publishing GitHub release '%s' (id=%s, make_latest=%s)",
+                tag,
+                release_id,
+                final_make_latest,
+            )
+            patch_resp = client.patch(
+                publish_url,
+                json={"draft": False, "make_latest": final_make_latest},
+                headers=api_headers,
                 timeout=timeout,
             )
-        finally:
-            if isinstance(buf, io.BytesIO):
-                buf.seek(0)
-        if upload_resp.status_code not in (200, 201):
-            raise RuntimeError(
-                f"Failed to upload asset '{asset_name}': "
-                f"HTTP {upload_resp.status_code} - {upload_resp.text}"
-            )
-        uploaded_assets.append(asset_name)
+            if patch_resp.status_code not in (200, 201):
+                raise RuntimeError(
+                    f"Uploaded all assets for '{tag}' (draft id={release_id}), "
+                    f"but failed to publish release: "
+                    f"HTTP {patch_resp.status_code} - {patch_resp.text}"
+                )
+            published_data = patch_resp.json()
+            if isinstance(published_data, dict):
+                release_data = published_data
 
-    return {
-        "dry_run": False,
-        "id": release_data.get("id"),
-        "html_url": release_data.get("html_url"),
-        "tag_name": release_data.get("tag_name", tag),
-        "draft": release_data.get("draft", draft),
-        "assets": uploaded_assets,
-    }
+        return {
+            "dry_run": False,
+            "id": release_data.get("id", release_id),
+            "html_url": release_data.get("html_url"),
+            "tag_name": release_data.get("tag_name", tag),
+            "draft": release_data.get("draft", draft),
+            "assets": uploaded_assets,
+        }
+    finally:
+        if own_session:
+            client.close()

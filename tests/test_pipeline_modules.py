@@ -19,6 +19,12 @@ from main import (
     run_rebuild,
     write_github_step_summary,
 )
+from src.alerts import (
+    DEFAULT_LABEL,
+    GitHubApiError,
+    close_failure_issues_on_recovery,
+    report_scheduled_failure,
+)
 from src.backfill import (
     build_dataset_from_zips,
     build_quarter_urls,
@@ -40,6 +46,7 @@ from src.download import (
     extract_txt_from_zip,
     iter_dataset_txts,
 )
+from src.http import DEFAULT_RETRY_STATUS_CODES, build_http_session
 from src.manifest import (
     check_for_revisions,
     fingerprint_zip,
@@ -76,6 +83,8 @@ from src.releases import (
     build_sha256sums,
     guess_asset_content_type,
     publish_release,
+    resolve_available_release_tag,
+    resolve_github_token,
     write_sha256sums,
 )
 from src.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
@@ -792,19 +801,22 @@ class TestReleases(unittest.TestCase):
         self.assertTrue(result["draft"])
         self.assertEqual(result["assets"], ["hogar_data.zip"])
         self.assertEqual(session.post.call_count, 2)
+        session.patch.assert_not_called()
 
     def test_publish_release_uploads_in_memory_asset_buffers_and_resets_seek(self):
         captured_uploads: list[tuple[str, bytes, str]] = []
+        create_payloads: list[dict] = []
 
         def fake_post(url, **kwargs):
             if url.endswith("/releases"):
+                create_payloads.append(kwargs["json"])
                 return _make_response(
                     201,
                     json_data={
                         "id": 456,
                         "tag_name": "26-2T",
-                        "draft": False,
-                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/26-2T",
+                        "draft": True,
+                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/untagged-456",
                         "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/456/assets{?name,label}",
                     },
                 )
@@ -819,8 +831,20 @@ class TestReleases(unittest.TestCase):
             )
             return _make_response(201, json_data={"name": kwargs["params"]["name"]})
 
+        def fake_patch(url, **kwargs):
+            return _make_response(
+                200,
+                json_data={
+                    "id": 456,
+                    "tag_name": "26-2T",
+                    "draft": kwargs["json"]["draft"],
+                    "html_url": "https://github.com/jpoletti/eph-database/releases/tag/26-2T",
+                },
+            )
+
         session = MagicMock()
         session.post.side_effect = fake_post
+        session.patch.side_effect = fake_patch
 
         hogar_buf = io.BytesIO(b"hogar-zip-bytes")
         hogar_buf.seek(5)  # Non-zero initial cursor to verify seek(0) before upload
@@ -838,6 +862,14 @@ class TestReleases(unittest.TestCase):
         )
 
         self.assertFalse(result["dry_run"])
+        self.assertFalse(result["draft"])
+        self.assertEqual(create_payloads[0]["draft"], True)
+        self.assertEqual(create_payloads[0]["make_latest"], "false")
+        session.patch.assert_called_once()
+        self.assertEqual(
+            session.patch.call_args.kwargs["json"],
+            {"draft": False, "make_latest": "true"},
+        )
         self.assertEqual(
             result["assets"], ["hogar_data.zip", "individual_data.zip"]
         )
@@ -1304,6 +1336,15 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
         mock_session.head.side_effect = fake_head
         mock_session.get.side_effect = fake_get
         mock_session.post.side_effect = fake_post
+        mock_session.patch.side_effect = lambda url, **kwargs: _make_response(
+            200,
+            json_data={
+                "id": 999,
+                "tag_name": posted_tags[-1],
+                "draft": False,
+                "html_url": f"https://github.com/jpoletti/eph-database/releases/tag/{posted_tags[-1]}",
+            },
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1332,7 +1373,7 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
             )
 
             with (
-                patch("main.requests.Session", return_value=mock_session),
+                patch("main.build_http_session", return_value=mock_session),
                 patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
             ):
                 result_quarter = run_pipeline(cfg)
@@ -1449,6 +1490,15 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
 
         session = MagicMock()
         session.post.side_effect = fake_post
+        session.patch.return_value = _make_response(
+            200,
+            json_data={
+                "id": 77,
+                "tag_name": "26-2T-20261225",
+                "draft": False,
+                "html_url": "https://github.com/jpoletti/eph-database/releases/tag/26-2T-20261225",
+            },
+        )
 
         publish_release(
             repo="jpoletti/eph-database",
@@ -1605,6 +1655,15 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
         mock_session.head.side_effect = fake_head
         mock_session.get.side_effect = fake_get
         mock_session.post.side_effect = fake_post
+        mock_session.patch.return_value = _make_response(
+            200,
+            json_data={
+                "id": 101,
+                "tag_name": "24-2T",
+                "draft": False,
+                "html_url": "https://github.com/jpoletti/eph-database/releases/tag/24-2T",
+            },
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1627,7 +1686,7 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
 
             stdout_buf = io.StringIO()
             with (
-                patch("main.requests.Session", return_value=mock_session),
+                patch("main.build_http_session", return_value=mock_session),
                 patch.dict(
                     os.environ,
                     {
@@ -1740,7 +1799,7 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
 
             stdout_buf = io.StringIO()
             with (
-                patch("main.requests.Session", return_value=mock_session),
+                patch("main.build_http_session", return_value=mock_session),
                 patch.dict(
                     os.environ,
                     {
@@ -1849,6 +1908,15 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
         mock_session.__exit__.return_value = False
         mock_session.get.side_effect = fake_get
         mock_session.post.side_effect = fake_post
+        mock_session.patch.side_effect = lambda url, **kwargs: _make_response(
+            200,
+            json_data={
+                "id": 500,
+                "tag_name": posted_tags[-1],
+                "draft": False,
+                "html_url": f"https://github.com/jpoletti/eph-database/releases/tag/{posted_tags[-1]}",
+            },
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1868,7 +1936,7 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
             )
 
             with (
-                patch("main.requests.Session", return_value=mock_session),
+                patch("main.build_http_session", return_value=mock_session),
                 patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
             ):
                 end_q = run_rebuild(
@@ -1903,6 +1971,335 @@ class TestParquetAssetsFallbackAndRebuild(unittest.TestCase):
             self.assertEqual(meta["quarters_covered"], ["24-1T", "24-2T"])
             self.assertEqual(len(meta["assets"]), 4)
             self.assertEqual(set(meta["indec_sources"].keys()), {"24-1T", "24-2T"})
+
+
+class TestActionsReliabilityAndHardening(unittest.TestCase):
+    def test_build_http_session_configures_retry_adapter(self):
+        session = build_http_session(total_retries=4, backoff_factor=0.5)
+        try:
+            for prefix in ("https://", "http://"):
+                adapter = session.get_adapter(prefix)
+                retry = adapter.max_retries
+                self.assertEqual(retry.total, 4)
+                self.assertEqual(retry.backoff_factor, 0.5)
+                self.assertEqual(
+                    tuple(retry.status_forcelist), DEFAULT_RETRY_STATUS_CODES
+                )
+                self.assertFalse(retry.raise_on_status)
+                self.assertIn("GET", retry.allowed_methods)
+                self.assertIn("HEAD", retry.allowed_methods)
+                self.assertNotIn("POST", retry.allowed_methods)
+        finally:
+            session.close()
+
+    def test_publish_release_deletes_incomplete_draft_when_upload_fails(self):
+        post_calls: list[str] = []
+
+        def fake_post(url, **kwargs):
+            post_calls.append(url)
+            if url.endswith("/releases"):
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 888,
+                        "tag_name": "26-3T",
+                        "draft": True,
+                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/untagged-888",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/888/assets{?name,label}",
+                    },
+                )
+            if kwargs["params"]["name"] == "hogar_data.parquet":
+                return _make_response(201, json_data={"name": "hogar_data.parquet"})
+            return _make_response(400, text="Bad Request")
+
+        session = MagicMock()
+        session.post.side_effect = fake_post
+        session.delete.return_value = _make_response(204)
+
+        with self.assertRaises(RuntimeError):
+            publish_release(
+                repo="jpoletti/eph-database",
+                tag="26-3T",
+                asset_buffers={
+                    "hogar_data.parquet": b"PAR1okPAR1",
+                    "individual_data.parquet": b"PAR1failPAR1",
+                },
+                token="test-token",
+                session=session,
+                upload_retries=1,
+                retry_backoff=0.0,
+            )
+
+        session.patch.assert_not_called()
+        session.delete.assert_called_once()
+        self.assertTrue(
+            session.delete.call_args.args[0].endswith("/releases/888")
+        )
+
+    def test_publish_release_retries_upload_with_buffer_rewind_and_422_cleanup(self):
+        seen_payloads: list[bytes] = []
+        attempt_counter = {"n": 0}
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 901,
+                        "tag_name": "26-3T",
+                        "draft": True,
+                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/untagged-901",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/901/assets{?name,label}",
+                    },
+                )
+            attempt_counter["n"] += 1
+            buf = kwargs["data"]
+            seen_payloads.append(buf.read() if isinstance(buf, io.BytesIO) else buf)
+            if attempt_counter["n"] == 1:
+                raise requests.exceptions.ConnectionError("reset by peer")
+            if attempt_counter["n"] == 2:
+                return _make_response(422, text="already_exists")
+            if attempt_counter["n"] == 3:
+                return _make_response(503, text="service unavailable")
+            return _make_response(201, json_data={"name": "hogar_data.parquet"})
+
+        session = MagicMock()
+        session.post.side_effect = fake_post
+        session.get.return_value = _make_response(
+            200, json_data=[{"id": 55, "name": "hogar_data.parquet"}]
+        )
+        session.delete.return_value = _make_response(204)
+        session.patch.return_value = _make_response(
+            200,
+            json_data={
+                "id": 901,
+                "tag_name": "26-3T",
+                "draft": False,
+                "html_url": "https://github.com/jpoletti/eph-database/releases/tag/26-3T",
+            },
+        )
+
+        buf = io.BytesIO(b"PAR1fullpayloadPAR1")
+        result = publish_release(
+            repo="jpoletti/eph-database",
+            tag="26-3T",
+            asset_buffers={"hogar_data.parquet": buf},
+            token="test-token",
+            session=session,
+            upload_retries=4,
+            retry_backoff=0.0,
+        )
+
+        self.assertEqual(result["assets"], ["hogar_data.parquet"])
+        self.assertFalse(result["draft"])
+        self.assertEqual(seen_payloads, [b"PAR1fullpayloadPAR1"] * 4)
+        self.assertEqual(buf.tell(), 0)
+        session.delete.assert_called_once()
+        self.assertTrue(
+            session.delete.call_args.args[0].endswith("/releases/assets/55")
+        )
+        session.patch.assert_called_once()
+
+    def test_resolve_available_release_tag_increments_on_collision(self):
+        session = MagicMock()
+        session.get.side_effect = [
+            _make_response(200, json_data={"tag_name": "26-2T-20261227"}),
+            _make_response(200, json_data={"tag_name": "26-2T-20261227-2"}),
+            _make_response(404),
+        ]
+
+        chosen = resolve_available_release_tag(
+            "jpoletti/eph-database",
+            "26-2T-20261227",
+            token="test-token",
+            session=session,
+        )
+        self.assertEqual(chosen, "26-2T-20261227-3")
+        self.assertEqual(session.get.call_count, 3)
+
+    def test_run_rebuild_fails_fast_without_github_token(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            state_file.write_text("24-2T", encoding="utf-8")
+            cfg = PipelineConfig(state_file=state_file)
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("GITHUB_TOKEN", "GH_TOKEN")
+            }
+            with (
+                patch.dict(os.environ, clean_env, clear=True),
+                patch("main.build_http_session") as mock_session_factory,
+            ):
+                with self.assertRaises(RuntimeError):
+                    run_rebuild(cfg, start_quarter="24-1T", end_quarter="24-2T")
+                mock_session_factory.assert_not_called()
+
+    def test_run_pipeline_fails_fast_without_token_before_downloading_zips(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+
+        def fake_head(url, **kwargs):
+            if url == q2.indec_url():
+                return _make_response(200, headers={"Content-Type": "application/zip"})
+            return _make_response(404)
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.head.side_effect = fake_head
+        mock_session.get.return_value = _make_response(404)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            state_file.write_text(q1.code, encoding="utf-8")
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=tmp / "quarters_manifest.json",
+                lookahead_quarters=1,
+            )
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("GITHUB_TOKEN", "GH_TOKEN")
+            }
+            with (
+                patch.dict(os.environ, clean_env, clear=True),
+                patch("main.build_http_session", return_value=mock_session),
+            ):
+                with self.assertRaises(RuntimeError):
+                    run_pipeline(cfg, check_revisions=False)
+
+            # Should never have attempted to download INDEC ZIP or release assets
+            downloaded_urls = [
+                call.args[0] for call in mock_session.get.call_args_list
+            ]
+            self.assertNotIn(q2.indec_url(), downloaded_urls)
+            self.assertFalse(
+                any(u.endswith(".parquet") or u.endswith(".zip") for u in downloaded_urls)
+            )
+
+
+class TestScheduledFailureAlerts(unittest.TestCase):
+    def test_report_scheduled_failure_opens_new_issue_and_updates_in_place(self):
+        calls: list[tuple[str, str, dict | None]] = []
+        created_issue: dict[str, object] = {}
+
+        def fake_request(method, url, *, token, payload=None, timeout=30):
+            calls.append((method, url, payload))
+            if method == "POST" and url.endswith("/labels"):
+                raise GitHubApiError(422, "already_exists")
+            if method == "GET" and "/issues?" in url:
+                if created_issue:
+                    return 200, [
+                        {"number": 99, "pull_request": {}},  # PR must be ignored
+                        created_issue,
+                    ]
+                return 200, [{"number": 99, "pull_request": {}}]
+            if method == "POST" and url.endswith("/issues"):
+                created_issue.update(
+                    {
+                        "number": 7,
+                        "html_url": "https://github.com/jpoletti/eph-database/issues/7",
+                        "body": payload["body"],
+                    }
+                )
+                return 201, dict(created_issue)
+            if method == "PATCH" and url.endswith("/issues/7"):
+                created_issue["body"] = payload["body"]
+                return 200, dict(created_issue)
+            raise AssertionError(f"Unexpected API call: {method} {url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "pipeline.log"
+            log_file.write_text(
+                "INFO: checking INDEC\nUnexpectedColumnsError: NEW_COL\n",
+                encoding="utf-8",
+            )
+
+            first = report_scheduled_failure(
+                repo="jpoletti/eph-database",
+                run_url="https://github.com/jpoletti/eph-database/actions/runs/1001",
+                token="tok",
+                log_path=log_file,
+                now=datetime(2026, 12, 27, 3, 5, 0, tzinfo=timezone.utc),
+                request_fn=fake_request,
+            )
+            self.assertEqual(first["action"], "created")
+            self.assertEqual(first["number"], 7)
+            self.assertEqual(first["failure_count"], 1)
+            self.assertIn("UnexpectedColumnsError: NEW_COL", str(created_issue["body"]))
+            self.assertIn("Consecutive failures**: 1", str(created_issue["body"]))
+
+            second = report_scheduled_failure(
+                repo="jpoletti/eph-database",
+                run_url="https://github.com/jpoletti/eph-database/actions/runs/1002",
+                token="tok",
+                log_path=log_file,
+                now=datetime(2026, 12, 28, 3, 5, 0, tzinfo=timezone.utc),
+                request_fn=fake_request,
+            )
+            self.assertEqual(second["action"], "updated")
+            self.assertEqual(second["number"], 7)
+            self.assertEqual(second["failure_count"], 2)
+            body2 = str(created_issue["body"])
+            self.assertIn("Consecutive failures**: 2", body2)
+            self.assertIn("/actions/runs/1002", body2)
+            self.assertIn("/actions/runs/1001", body2)
+
+            # Verify no duplicate issue was created
+            issue_creates = [
+                c for c in calls if c[0] == "POST" and c[1].endswith("/issues")
+            ]
+            self.assertEqual(len(issue_creates), 1)
+
+    def test_close_failure_issues_on_recovery_comments_and_closes(self):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_request(method, url, *, token, payload=None, timeout=30):
+            calls.append((method, url, payload))
+            if method == "GET" and "/issues?" in url:
+                return 200, [
+                    {"number": 7, "title": "Scheduled EPH data update failed"},
+                    {"number": 8, "pull_request": {}},
+                ]
+            if method == "POST" and url.endswith("/issues/7/comments"):
+                return 201, {"id": 1}
+            if method == "PATCH" and url.endswith("/issues/7"):
+                return 200, {"number": 7, "state": "closed"}
+            raise AssertionError(f"Unexpected API call: {method} {url}")
+
+        closed = close_failure_issues_on_recovery(
+            repo="jpoletti/eph-database",
+            run_url="https://github.com/jpoletti/eph-database/actions/runs/1003",
+            token="tok",
+            now=datetime(2026, 12, 29, 3, 5, 0, tzinfo=timezone.utc),
+            request_fn=fake_request,
+        )
+        self.assertEqual(closed, [7])
+        self.assertEqual(calls[1][0], "POST")
+        self.assertIn("/actions/runs/1003", calls[1][2]["body"])
+        self.assertEqual(calls[2][0], "PATCH")
+        self.assertEqual(
+            calls[2][2], {"state": "closed", "state_reason": "completed"}
+        )
+
+    def test_close_failure_issues_on_recovery_noop_when_none_open(self):
+        def fake_request(method, url, *, token, payload=None, timeout=30):
+            self.assertEqual(method, "GET")
+            return 200, []
+
+        closed = close_failure_issues_on_recovery(
+            repo="jpoletti/eph-database",
+            run_url="https://github.com/jpoletti/eph-database/actions/runs/1004",
+            token="tok",
+            request_fn=fake_request,
+        )
+        self.assertEqual(closed, [])
 
 
 if __name__ == "__main__":
