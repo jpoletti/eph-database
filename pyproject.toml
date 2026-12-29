@@ -1,18 +1,25 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "eph-database"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Automated pipeline maintaining Argentina's INDEC EPH microdata as GitHub Releases."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "polars>=1.0,<3",
     "requests>=2.31,<3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jpoletti/eph-database"
+Repository = "https://github.com/jpoletti/eph-database"
+Issues = "https://github.com/jpoletti/eph-database/issues"
+Releases = "https://github.com/jpoletti/eph-database/releases"
 
 [project.optional-dependencies]
 progress = [
@@ -28,6 +35,9 @@ eph-db = "eph_database.cli:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
+
+[tool.setuptools.dynamic]
+version = { attr = "eph_database.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

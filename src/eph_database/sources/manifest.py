@@ -8,6 +8,7 @@ import json
 import logging
 from pathlib import Path
 import time
+import zipfile
 
 import requests
 
@@ -368,7 +369,12 @@ def check_for_revisions(
                     session=client,
                     timeout=download_timeout,
                 )
-            except (requests.exceptions.RequestException, RuntimeError, ValueError) as exc:
+            except (
+                requests.exceptions.RequestException,
+                RuntimeError,
+                ValueError,
+                zipfile.BadZipFile,
+            ) as exc:
                 msg = f"Confirmation download failed: {exc}"
                 logger.warning(
                     "Could not verify candidate revision for %s: %s",

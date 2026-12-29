@@ -470,6 +470,53 @@ def _is_zip_response(response: requests.Response) -> bool:
     content_type = response.headers.get("Content-Type", "").lower()
     return "zip" in content_type or "octet-stream" in content_type
 
+def _probe_zip_availability(
+    url: str,
+    *,
+    session: requests.Session | None = None,
+    timeout: int = 20,
+) -> tuple[bool, str | None]:
+    """Check whether ``url`` serves a ZIP archive and distinguish errors from 404s.
+
+    Returns:
+        Tuple of ``(available, error_reason)``. ``error_reason`` is ``None`` for
+        clean availability hits (HTTP 200 ZIP) and clean misses (e.g. HTTP 404),
+        and non-empty for network failures or transient HTTP 429/5xx responses.
+    """
+    client = session or requests
+    try:
+        response = client.head(
+            url,
+            headers=DEFAULT_HEADERS,
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        if _is_zip_response(response):
+            return True, None
+        if response.status_code == 429 or response.status_code >= 500:
+            return False, f"HTTP {response.status_code}"
+        if response.status_code not in (403, 405):
+            return False, None
+    except requests.exceptions.RequestException as exc:
+        return False, str(exc)
+
+    try:
+        with client.get(
+            url,
+            headers=DEFAULT_HEADERS,
+            timeout=timeout,
+            allow_redirects=True,
+            stream=True,
+        ) as response:
+            if _is_zip_response(response):
+                return True, None
+            if response.status_code == 429 or response.status_code >= 500:
+                return False, f"HTTP {response.status_code}"
+            return False, None
+    except requests.exceptions.RequestException as exc:
+        return False, str(exc)
+
+
 def is_zip_available(
     url: str,
     *,
@@ -482,32 +529,10 @@ def is_zip_available(
     (e.g. 405 Method Not Allowed), falls back to a streaming ``GET`` and
     immediately closes the connection after inspecting headers.
     """
-    client = session or requests
-    try:
-        response = client.head(
-            url,
-            headers=DEFAULT_HEADERS,
-            timeout=timeout,
-            allow_redirects=True,
-        )
-        if _is_zip_response(response):
-            return True
-        if response.status_code not in (403, 405):
-            return False
-    except requests.exceptions.RequestException:
-        return False
-
-    try:
-        with client.get(
-            url,
-            headers=DEFAULT_HEADERS,
-            timeout=timeout,
-            allow_redirects=True,
-            stream=True,
-        ) as response:
-            return _is_zip_response(response)
-    except requests.exceptions.RequestException:
-        return False
+    available, _ = _probe_zip_availability(
+        url, session=session, timeout=timeout
+    )
+    return available
 
 def discover_new_quarters(
     last_known: Quarter,
@@ -559,9 +584,15 @@ def discover_new_quarters(
         for q in candidate_quarters(last_known, n_quarters=n_quarters)
         if q not in discovered
     ]
+    probe_errors: dict[Quarter, str] = {}
     for quarter in probed_quarters:
+        quarter_errors: list[str] = []
+        had_clean_miss = False
         for url in quarter.indec_candidate_urls():
-            if is_zip_available(url, session=session, timeout=timeout):
+            available, error = _probe_zip_availability(
+                url, session=session, timeout=timeout
+            )
+            if available:
                 item = DiscoveredQuarter(
                     quarter=quarter, url=url, layer="fallback_probe"
                 )
@@ -574,6 +605,12 @@ def discover_new_quarters(
                     url,
                 )
                 break
+            if error is not None:
+                quarter_errors.append(error)
+            else:
+                had_clean_miss = True
+        if quarter not in discovered and quarter_errors and not had_clean_miss:
+            probe_errors[quarter] = quarter_errors[-1]
 
     ordered = dict(sorted(discovered.items()))
     return DiscoveryResult(
@@ -583,30 +620,8 @@ def discover_new_quarters(
         catalog_latest=max(catalog) if catalog else None,
         probed_quarters=probed_quarters,
         catalog=catalog,
+        probe_errors=probe_errors,
     )
-
-def find_new_quarters(
-    last_known: Quarter,
-    n_quarters: int = 4,
-    *,
-    session: requests.Session | None = None,
-    timeout: int = 20,
-    use_catalog: bool = True,
-) -> dict[Quarter, str]:
-    """Probe INDEC for newly published quarters after ``last_known``.
-
-    Returns:
-        Ordered mapping of ``{Quarter: indec_zip_url}`` for every available
-        new quarter.
-    """
-    result = discover_new_quarters(
-        last_known,
-        n_quarters=n_quarters,
-        session=session,
-        timeout=timeout,
-        use_catalog=use_catalog,
-    )
-    return result.urls
 
 
 def build_quarter_urls(

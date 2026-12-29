@@ -7,14 +7,13 @@ from io import BytesIO
 import logging
 import os
 import re
-import time
 from typing import Literal
 import zipfile
 
 import requests
 
 from eph_database.models import Quarter
-from eph_database.sources.discovery import DEFAULT_HEADERS, _is_zip_response
+from eph_database.sources.discovery import DEFAULT_HEADERS
 
 logger = logging.getLogger(__name__)
 
@@ -88,71 +87,22 @@ def download_release_zip(
 def extract_release_csv(archive: BytesIO) -> BytesIO:
     """Extract the CSV file from a single release ZIP into memory."""
     archive.seek(0)
-    with zipfile.ZipFile(archive) as zf:
-        names = [n for n in zf.namelist() if os.path.basename(n)]
-        if not names:
-            raise ValueError("Release ZIP archive is empty.")
-        return BytesIO(zf.read(names[0]))
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            names = [
+                n
+                for n in zf.namelist()
+                if not n.endswith(("/", "\\"))
+                and "__MACOSX" not in n.replace("\\", "/").split("/")
+                and os.path.basename(n)
+                and not os.path.basename(n).startswith(".")
+            ]
+            if not names:
+                raise ValueError("Release ZIP archive is empty.")
+            return BytesIO(zf.read(names[0]))
+    finally:
+        archive.seek(0)
 
-def download_release_zips(
-    repo: str = "jpoletti/eph-database",
-    *,
-    hogar_filename: str = "hogar_data.zip",
-    individual_filename: str = "individual_data.zip",
-    session: requests.Session | None = None,
-    timeout: int = 120,
-) -> tuple[BytesIO, BytesIO]:
-    """Download the hogar and individual ZIPs from the latest GitHub Release."""
-    hogar_zip = download_release_zip(
-        hogar_filename, repo=repo, session=session, timeout=timeout
-    )
-    ind_zip = download_release_zip(
-        individual_filename, repo=repo, session=session, timeout=timeout
-    )
-    return hogar_zip, ind_zip
-
-def extract_release_csvs(
-    hogar_zip: BytesIO, individual_zip: BytesIO
-) -> tuple[BytesIO, BytesIO]:
-    """Extract the CSV file from each release ZIP into memory."""
-    return extract_release_csv(hogar_zip), extract_release_csv(individual_zip)
-
-def download_new_zips(
-    quarter_urls: dict[Quarter, str],
-    *,
-    session: requests.Session | None = None,
-    timeout: int = 120,
-    delay: float = 0.0,
-    show_progress: bool = False,
-) -> dict[Quarter, BytesIO]:
-    """Download new INDEC quarter ZIP files into memory."""
-    client = session or requests
-    zip_files: dict[Quarter, BytesIO] = {}
-    items = list(quarter_urls.items())
-    total = len(items)
-    iterator: object = items
-    if show_progress:
-        try:
-            from tqdm import tqdm
-
-            iterator = tqdm(items, desc="Downloading INDEC ZIPs")
-        except ImportError:
-            pass
-
-    for idx, (quarter, url) in enumerate(iterator):  # type: ignore[arg-type]
-        logger.info("Downloading INDEC ZIP for %s from %s", quarter.code, url)
-        response = client.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
-        if not _is_zip_response(response):
-            content_type = response.headers.get("Content-Type", "unknown")
-            raise RuntimeError(
-                f"Failed to download EPH data for {quarter.code} ({url}): "
-                f"HTTP {response.status_code} (Content-Type: {content_type})"
-            )
-        zip_files[quarter] = BytesIO(response.content)
-        if delay > 0 and idx < total - 1:
-            time.sleep(delay)
-
-    return zip_files
 
 def _find_dataset_member(
     zf: zipfile.ZipFile, dataset: DatasetName
@@ -164,8 +114,13 @@ def _find_dataset_member(
         )
     matched: str | None = None
     for member in zf.namelist():
-        filename = os.path.basename(member)
-        if not filename or not filename.lower().endswith(".txt"):
+        if member.endswith(("/", "\\")):
+            continue
+        parts = [p for p in member.replace("\\", "/").split("/") if p]
+        if not parts or "__MACOSX" in parts:
+            continue
+        filename = parts[-1]
+        if filename.startswith(".") or not filename.lower().endswith(".txt"):
             continue
         if _HOGAR_RE.search(filename):
             if dataset == "hogar":

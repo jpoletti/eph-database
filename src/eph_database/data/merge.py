@@ -13,7 +13,6 @@ import polars as pl
 from eph_database.data.quality import (
     UnexpectedColumnsError,
     normalize_column_name,
-    read_eph_table,
 )
 from eph_database.models import DatasetSummary, Quarter
 
@@ -123,15 +122,6 @@ def concat_aligned(
         aligned.append(df.select(exprs))
 
     return pl.concat(aligned, how="vertical")
-
-
-def align_and_concat(
-    old_df: pl.DataFrame,
-    new_df: pl.DataFrame,
-    schema: dict[str, pl.DataType] | None = None,
-) -> pl.DataFrame:
-    """Check column dtype matches, align by column name, and concatenate."""
-    return concat_aligned([old_df, new_df], schema=schema)
 
 
 def drop_quarters(
@@ -263,83 +253,6 @@ def merge_dataframe(
         merged = concat_aligned([merged, *new_dfs], schema=effective_schema)
 
     return sort_eph_dataframe(merged)
-
-
-def merge_dataset(
-    old_csv,
-    new_dfs: list[pl.DataFrame],
-    *,
-    schema: dict[str, pl.DataType] | None = None,
-    strict_columns: bool = True,
-    replace_quarters: Iterable[Quarter] | None = None,
-) -> pl.DataFrame:
-    """Read the existing release CSV, optionally drop revised quarters, and merge."""
-    effective_schema = schema or {}
-    base_df = read_eph_table(
-        old_csv,
-        schema=effective_schema,
-        separator=",",
-        decimal_comma=False,
-        source_name="release_csv",
-        strict_columns=strict_columns,
-    )
-    return merge_dataframe(
-        base_df,
-        new_dfs,
-        schema=effective_schema,
-        replace_quarters=replace_quarters,
-    )
-
-
-def merge_dataset_from_parquet(
-    old_parquet: io.BytesIO | str | Path,
-    new_dfs: list[pl.DataFrame],
-    *,
-    schema: dict[str, pl.DataType] | None = None,
-    strict_columns: bool = True,
-    replace_quarters: Iterable[Quarter] | None = None,
-) -> pl.DataFrame:
-    """Read the existing release Parquet, optionally drop revised quarters, and merge."""
-    effective_schema = schema or {}
-    base_df = read_release_parquet(
-        old_parquet,
-        schema=effective_schema,
-        strict_columns=strict_columns,
-        source_name="release_parquet",
-    )
-    return merge_dataframe(
-        base_df,
-        new_dfs,
-        schema=effective_schema,
-        replace_quarters=replace_quarters,
-    )
-
-
-def read_text_and_merge(
-    old_csv,
-    new_txt: list,
-    schema: dict[str, pl.DataType] | None = None,
-    strict_columns: bool = True,
-) -> pl.DataFrame:
-    """Read the existing release CSV and new INDEC TXT files and merge safely."""
-    effective_schema = schema or {}
-    new_dfs = [
-        read_eph_table(
-            file,
-            schema=effective_schema,
-            separator=";",
-            decimal_comma=True,
-            source_name=f"new_txt[{idx}]",
-            strict_columns=strict_columns,
-        )
-        for idx, file in enumerate(new_txt)
-    ]
-    return merge_dataset(
-        old_csv,
-        new_dfs,
-        schema=effective_schema,
-        strict_columns=strict_columns,
-    )
 
 
 def dataframe_to_zip_bytes(

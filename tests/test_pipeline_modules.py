@@ -24,10 +24,10 @@ from eph_database.data.merge import (
     dataframe_to_parquet_bytes,
     dataframe_to_zip_bytes,
     drop_quarters,
-    merge_dataset,
+    merge_dataframe,
     summarize_dataset,
 )
-from eph_database.data.quality import QualityCheckError
+from eph_database.data.quality import QualityCheckError, read_eph_table
 from eph_database.data.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
 from eph_database.github.alerts import (
     GitHubApiError,
@@ -35,7 +35,7 @@ from eph_database.github.alerts import (
     report_scheduled_failure,
 )
 from eph_database.github.releases import (
-    build_initial_release_notes,
+    build_rebuild_release_notes,
     build_rebuild_release_tag,
     build_release_metadata,
     build_release_notes,
@@ -73,14 +73,12 @@ from eph_database.sources.discovery import (
     candidate_quarters,
     discover_new_quarters,
     fetch_indec_catalog_urls,
-    find_new_quarters,
     is_zip_available,
     parse_indec_catalog_html,
     parse_quarter_from_filename,
     read_last_known_quarter,
 )
 from eph_database.sources.download import (
-    download_new_zips,
     download_release_parquet,
     extract_new_zips,
     extract_txt_from_zip,
@@ -88,6 +86,7 @@ from eph_database.sources.download import (
 )
 from eph_database.sources.manifest import (
     check_for_revisions,
+    fetch_zip_with_fingerprint,
     fingerprint_zip,
     populate_manifest,
     read_manifest,
@@ -332,7 +331,7 @@ class TestDiscovery(unittest.TestCase):
         session.get.assert_called_once()
         self.assertTrue(session.get.call_args.kwargs["stream"])
 
-    def test_find_new_quarters_returns_available_only(self):
+    def test_discover_new_quarters_returns_available_urls_only(self):
         available_url = Quarter.parse("25-4T").indec_url()
         session = MagicMock()
         session.get.return_value = _make_response(404)
@@ -342,7 +341,9 @@ class TestDiscovery(unittest.TestCase):
             else _make_response(404)
         )
 
-        found = find_new_quarters(Quarter.parse("25-3T"), n_quarters=2, session=session)
+        found = discover_new_quarters(
+            Quarter.parse("25-3T"), n_quarters=2, session=session
+        ).urls
         self.assertEqual(found, {Quarter.parse("25-4T"): available_url})
 
     def test_discover_new_quarters_uses_layer1_catalog_for_irregular_filename(self):
@@ -504,36 +505,28 @@ class TestReporting(unittest.TestCase):
 
 
 class TestDownloadExtract(unittest.TestCase):
-    def test_download_new_zips_downloads_in_memory_with_optional_delay(self):
+    def test_fetch_zip_with_fingerprint_downloads_in_memory(self):
         q1 = Quarter.parse("25-3T")
-        q2 = Quarter.parse("25-4T")
         z1 = _make_indec_zip_bytes()
-        z2 = _make_indec_zip_bytes()
         session = MagicMock()
-        session.get.side_effect = [
-            _make_response(
-                200, headers={"Content-Type": "application/zip"}, content=z1
-            ),
-            _make_response(
-                200,
-                headers={"Content-Type": "application/octet-stream"},
-                content=z2,
-            ),
-        ]
+        session.get.return_value = _make_response(
+            200,
+            headers={
+                "Content-Type": "application/zip",
+                "ETag": '"z1:0"',
+            },
+            content=z1,
+        )
 
-        with patch("eph_database.sources.download.time.sleep") as mock_sleep:
-            zips = download_new_zips(
-                {q1: q1.indec_url(), q2: q2.indec_url()},
-                session=session,
-                delay=0.5,
-            )
+        archive, fp = fetch_zip_with_fingerprint(
+            q1.indec_url(), quarter=q1, session=session
+        )
 
-        self.assertEqual(list(zips.keys()), [q1, q2])
-        self.assertEqual(zips[q1].getvalue(), z1)
-        self.assertEqual(zips[q2].getvalue(), z2)
-        mock_sleep.assert_called_once_with(0.5)
+        self.assertEqual(archive.getvalue(), z1)
+        self.assertEqual(fp.etag, '"z1:0"')
+        self.assertEqual(fp.url, q1.indec_url())
 
-    def test_download_new_zips_rejects_http_200_html_response(self):
+    def test_fetch_zip_with_fingerprint_rejects_http_200_html_response(self):
         q = Quarter.parse("26-3T")
         session = MagicMock()
         session.get.return_value = _make_response(
@@ -543,8 +536,25 @@ class TestDownloadExtract(unittest.TestCase):
         )
 
         with self.assertRaises(RuntimeError) as ctx:
-            download_new_zips({q: q.indec_url()}, session=session)
+            fetch_zip_with_fingerprint(q.indec_url(), quarter=q, session=session)
         self.assertIn("text/html", str(ctx.exception))
+
+    def test_extract_txt_from_zip_ignores_macosx_and_appledouble_entries(self):
+        q = Quarter.parse("25-4T")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("EPH/usu_hogar_T425.txt", b"CODUSU;ANO4\nH1;2025\n")
+            zf.writestr("EPH/usu_individual_T425.txt", b"CODUSU;ANO4\nP1;2025\n")
+            # Trailing macOS metadata entries must not overwrite real members
+            zf.writestr("__MACOSX/EPH/._usu_hogar_T425.txt", b"\x00\x05\x16\x07junk")
+            zf.writestr("__MACOSX/EPH/._usu_individual_T425.txt", b"\x00\x05\x16\x07junk")
+            zf.writestr("EPH/._usu_hogar_T425.txt", b"hidden-dotfile")
+
+        hogar_buf = extract_txt_from_zip(buf, "hogar", quarter=q)
+        ind_buf = extract_txt_from_zip(buf, "individual", quarter=q)
+        self.assertEqual(hogar_buf.getvalue(), b"CODUSU;ANO4\nH1;2025\n")
+        self.assertEqual(ind_buf.getvalue(), b"CODUSU;ANO4\nP1;2025\n")
+        self.assertEqual(validate_zip_archives({q: buf}, expected_quarters=[q]), [])
 
     def test_extract_new_zips_pairs_hogar_and_individual_by_quarter(self):
         q = Quarter.parse("25-4T")
@@ -677,7 +687,7 @@ class TestInMemoryBackfill(unittest.TestCase):
                 ind_zip_buf = dataframe_to_zip_bytes(
                     ind_df, "individual_data.csv"
                 )
-                notes = build_initial_release_notes(
+                notes = build_rebuild_release_notes(
                     [q1, q2], reports=[*hogar_reports, *ind_reports]
                 )
                 result = publish_release(
@@ -724,7 +734,7 @@ class TestInMemoryBackfill(unittest.TestCase):
 
 
 class TestReleases(unittest.TestCase):
-    def test_build_initial_release_notes_summarizes_range_and_reports(self):
+    def test_build_rebuild_release_notes_summarizes_range_and_reports(self):
         q1 = Quarter.parse("16-2T")
         q2 = Quarter.parse("26-2T")
         report = QualityReport(
@@ -733,8 +743,8 @@ class TestReleases(unittest.TestCase):
             row_count=18000,
             column_count=88,
         )
-        notes = build_initial_release_notes([q1, q2], reports=[report])
-        self.assertIn("**16-2T** through **26-2T** (2 quarters)", notes)
+        notes = build_rebuild_release_notes([q1, q2], reports=[report])
+        self.assertIn("Full EPH database rebuild covering **16-2T** through **26-2T** (2 quarters)", notes)
         self.assertIn("Data Quality Summary (1/1 passed)", notes)
         self.assertIn("[PASS] hogar (16-2T-hogar.txt)", notes)
 
@@ -900,6 +910,16 @@ class TestReleases(unittest.TestCase):
             )
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            empty_asset = Path(tmpdir) / "empty.zip"
+            empty_asset.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                publish_release(
+                    repo="jpoletti/eph-database",
+                    tag="26-2T",
+                    asset_paths=[empty_asset],
+                    dry_run=True,
+                )
+
             asset = Path(tmpdir) / "hogar_data.zip"
             asset.write_bytes(b"zip-bytes")
             with self.assertRaises(ValueError):
@@ -1195,9 +1215,38 @@ class TestManifestAndRevisionDetection(unittest.TestCase):
         self.assertEqual(reloaded[q1].etag, '"q1:0"')
         self.assertEqual(reloaded[q2].etag, '"q2:0"')
 
+    def test_check_for_revisions_records_bad_zip_file_in_failed_checks(self):
+        q = Quarter.parse("24-2T")
+        orig_zip = _make_indec_zip_bytes()
+        fp = fingerprint_zip(
+            io.BytesIO(orig_zip),
+            url=q.indec_url(),
+            etag='"old:0"',
+            quarter=q,
+        )
+        session = MagicMock()
+        session.head.return_value = _make_response(
+            200,
+            headers={
+                "Content-Type": "application/zip",
+                "ETag": '"new:0"',
+            },
+        )
+        session.get.return_value = _make_response(
+            200,
+            headers={"Content-Type": "application/zip", "ETag": '"new:0"'},
+            content=b"truncated-not-a-zip",
+        )
+
+        result = check_for_revisions({q: fp}, session=session)
+        self.assertEqual(result.checked_count, 1)
+        self.assertEqual(result.revised, {})
+        self.assertIn(q, result.failed_checks)
+        self.assertIn("Confirmation download failed", result.failed_checks[q])
+
 
 class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
-    def test_merge_dataset_replaces_only_revised_quarter_and_preserves_order(self):
+    def test_merge_dataframe_replaces_only_revised_quarter_and_preserves_order(self):
         old_csv = io.BytesIO(
             (
                 "CODUSU,NRO_HOGAR,ANO4,TRIMESTRE,ITF\n"
@@ -1205,6 +1254,12 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
                 "H2,1,2024,2,200\n"
                 "H3,1,2024,3,300\n"
             ).encode("utf-8")
+        )
+        base_df = read_eph_table(
+            old_csv,
+            schema=HOGAR_SCHEMA,
+            separator=",",
+            decimal_comma=False,
         )
         revised_q2 = pl.DataFrame(
             {
@@ -1216,8 +1271,8 @@ class TestSurgicalMergeAndRevisionPipeline(unittest.TestCase):
             }
         )
 
-        merged = merge_dataset(
-            old_csv,
+        merged = merge_dataframe(
+            base_df,
             [revised_q2],
             schema=HOGAR_SCHEMA,
             replace_quarters=[Quarter.parse("24-2T")],
@@ -2113,6 +2168,60 @@ class TestActionsReliabilityAndHardening(unittest.TestCase):
         )
         session.patch.assert_called_once()
 
+    def test_publish_release_retries_draft_creation_and_publish_patch(self):
+        post_create_calls = {"n": 0}
+        patch_calls = {"n": 0}
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                post_create_calls["n"] += 1
+                if post_create_calls["n"] == 1:
+                    return _make_response(503, text="service unavailable")
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 902,
+                        "tag_name": "26-3T",
+                        "draft": True,
+                        "html_url": "https://github.com/jpoletti/eph-database/releases/tag/untagged-902",
+                        "upload_url": "https://uploads.github.com/repos/jpoletti/eph-database/releases/902/assets{?name,label}",
+                    },
+                )
+            return _make_response(201, json_data={"name": kwargs["params"]["name"]})
+
+        def fake_patch(url, **kwargs):
+            patch_calls["n"] += 1
+            if patch_calls["n"] == 1:
+                raise requests.exceptions.ConnectionError("transient drop")
+            if patch_calls["n"] == 2:
+                return _make_response(502, text="bad gateway")
+            return _make_response(
+                200,
+                json_data={
+                    "id": 902,
+                    "tag_name": "26-3T",
+                    "draft": False,
+                    "html_url": "https://github.com/jpoletti/eph-database/releases/tag/26-3T",
+                },
+            )
+
+        session = MagicMock()
+        session.post.side_effect = fake_post
+        session.patch.side_effect = fake_patch
+
+        result = publish_release(
+            repo="jpoletti/eph-database",
+            tag="26-3T",
+            asset_buffers={"hogar_data.parquet": b"PAR1okPAR1"},
+            token="test-token",
+            session=session,
+            upload_retries=3,
+            retry_backoff=0.0,
+        )
+        self.assertFalse(result["draft"])
+        self.assertEqual(post_create_calls["n"], 2)
+        self.assertEqual(patch_calls["n"], 3)
+
     def test_resolve_available_release_tag_increments_on_collision(self):
         session = MagicMock()
         session.get.side_effect = [
@@ -2609,6 +2718,244 @@ class TestCliAndNewSubcommands(unittest.TestCase):
 
             summary_md = summary_file.read_text(encoding="utf-8")
             self.assertIn("Data quality checks**: FAILED", summary_md)
+
+    def test_run_pipeline_fails_loudly_on_total_indec_outage(self):
+        q1 = Quarter.parse("24-1T")
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.get.side_effect = requests.exceptions.ConnectionError("dns down")
+        mock_session.head.side_effect = requests.exceptions.ConnectionError("dns down")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            manifest_file = tmp / "quarters_manifest.json"
+            summary_file = tmp / "step_summary.md"
+            state_file.write_text(q1.code, encoding="utf-8")
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=manifest_file,
+                lookahead_quarters=2,
+            )
+
+            with (
+                patch(
+                    "eph_database.pipeline.build_http_session",
+                    return_value=mock_session,
+                ),
+                patch.dict(
+                    os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}
+                ),
+            ):
+                check_res = run_check(cfg, check_revisions=False)
+                self.assertTrue(check_res.indec_unreachable)
+                self.assertEqual(len(check_res.discovery.probe_errors), 2)
+                self.assertTrue(check_res.to_dict()["indec_unreachable"])
+
+                with self.assertRaises(RuntimeError) as ctx:
+                    run_pipeline(cfg, check_revisions=False)
+                self.assertIn("INDEC appears unreachable", str(ctx.exception))
+
+            summary_md = summary_file.read_text(encoding="utf-8")
+            self.assertIn("INDEC unreachable", summary_md)
+
+            # Also verify all tracked revision checks failing triggers outage
+            # even if Layer 1 catalog succeeded (e.g. CDN cache vs FTP down)
+            fp1 = QuarterFingerprint(
+                url=q1.indec_url(),
+                etag='"q1:0"',
+                zip_sha256="a" * 64,
+                hogar_txt_sha256="b" * 64,
+                individual_txt_sha256="c" * 64,
+            )
+            write_manifest({q1: fp1}, manifest_file)
+
+            rev_session = MagicMock()
+            rev_session.__enter__.return_value = rev_session
+            rev_session.__exit__.return_value = False
+            rev_session.get.return_value = _make_response(
+                200,
+                text=(
+                    "<strong>Base individual y hogar. Primer trimestre 2024.</strong>"
+                    '<a href="/ftp/cuadros/menusuperior/eph/EPH_usu_1_Trim_2024_txt.zip">Formato txt</a>'
+                ),
+            )
+            def _rev_head(url, **kwargs):
+                if url == q1.indec_url():
+                    raise requests.exceptions.ConnectionError("ftp down")
+                return _make_response(404)
+
+            rev_session.head.side_effect = _rev_head
+            with patch(
+                "eph_database.pipeline.build_http_session",
+                return_value=rev_session,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    run_pipeline(cfg, check_revisions=True)
+                self.assertIn("all 1 tracked revision check(s) failed", str(ctx.exception))
+
+    def test_run_pipeline_replaces_incoming_quarter_already_in_base_release(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+
+        # Base release already contains 24-2T (e.g. prior release succeeded, git push failed)
+        base_hogar = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2_STALE"],
+                "NRO_HOGAR": pl.Series([1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024, 2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1, 2], dtype=pl.Int8),
+                "ITF": pl.Series([100, 200], dtype=pl.Int64),
+            }
+        )
+        base_ind = pl.DataFrame(
+            {
+                "CODUSU": ["H1", "H2_STALE"],
+                "NRO_HOGAR": pl.Series([1, 1], dtype=pl.Int8),
+                "COMPONENTE": pl.Series([1, 1], dtype=pl.Int8),
+                "ANO4": pl.Series([2024, 2024], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1, 2], dtype=pl.Int8),
+                "P47T": pl.Series([100, 200], dtype=pl.Int64),
+            }
+        )
+        base_hogar_pq = dataframe_to_parquet_bytes(base_hogar).getvalue()
+        base_ind_pq = dataframe_to_parquet_bytes(base_ind).getvalue()
+
+        q2_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE;ITF\nH2_FRESH;1;2024;2;350\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE;P47T\nH2_FRESH;1;1;2024;2;350\n",
+        )
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.head.side_effect = lambda url, **kwargs: (
+            _make_response(200, headers={"Content-Type": "application/zip"})
+            if url == q2.indec_url()
+            else _make_response(404)
+        )
+        mock_session.get.side_effect = lambda url, **kwargs: (
+            _make_response(
+                200, headers={"Content-Type": "application/zip"}, content=q2_zip
+            )
+            if url == q2.indec_url()
+            else (
+                _make_response(200, content=base_hogar_pq)
+                if url.endswith("/hogar_data.parquet")
+                else (
+                    _make_response(200, content=base_ind_pq)
+                    if url.endswith("/individual_data.parquet")
+                    else _make_response(404)
+                )
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            state_file.write_text(q1.code, encoding="utf-8")
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=tmp / "quarters_manifest.json",
+                hogar_zip=tmp / "hogar_data.zip",
+                hogar_parquet=tmp / "hogar_data.parquet",
+                individual_zip=tmp / "individual_data.zip",
+                individual_parquet=tmp / "individual_data.parquet",
+                checksums_file=tmp / "SHA256SUMS.txt",
+                metadata_file=tmp / "metadata.json",
+                lookahead_quarters=1,
+                min_hogar_rows=1,
+                min_individual_rows=1,
+            )
+
+            with (
+                patch(
+                    "eph_database.pipeline.build_http_session",
+                    return_value=mock_session,
+                ),
+                self.assertLogs("eph_database.pipeline", level=logging.WARNING) as cm,
+            ):
+                run_pipeline(cfg, skip_upload=True, check_revisions=False)
+
+            merged_hogar = pl.read_parquet(cfg.hogar_parquet)
+            merged_ind = pl.read_parquet(cfg.individual_parquet)
+            self.assertEqual(merged_hogar["CODUSU"].to_list(), ["H1", "H2_FRESH"])
+            self.assertEqual(merged_ind["CODUSU"].to_list(), ["H1", "H2_FRESH"])
+            self.assertTrue(
+                any("already contains incoming quarter" in line for line in cm.output)
+            )
+
+    def test_run_upload_syncs_uploaded_metadata_on_tag_or_repo_override(self):
+        uploaded_meta: dict[str, bytes] = {}
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/releases"):
+                return _make_response(
+                    201,
+                    json_data={
+                        "id": 321,
+                        "tag_name": kwargs["json"]["tag_name"],
+                        "draft": True,
+                        "html_url": "https://github.com/fork/eph-database/releases/tag/24-2T-custom",
+                        "upload_url": "https://uploads.github.com/repos/fork/eph-database/releases/321/assets{?name,label}",
+                    },
+                )
+            name = kwargs["params"]["name"]
+            if name == "metadata.json":
+                data = kwargs["data"]
+                uploaded_meta[name] = data if isinstance(data, bytes) else data.read()
+            return _make_response(201, json_data={"name": name})
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.post.side_effect = fake_post
+        mock_session.patch.return_value = _make_response(
+            200,
+            json_data={
+                "id": 321,
+                "tag_name": "24-2T-custom",
+                "draft": False,
+                "html_url": "https://github.com/fork/eph-database/releases/tag/24-2T-custom",
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            hogar_pq = tmp / "hogar_data.parquet"
+            hogar_pq.write_bytes(b"PAR1fake-hogarPAR1")
+            _, infos = write_sha256sums([hogar_pq], tmp / "SHA256SUMS.txt")
+            meta = build_release_metadata(
+                repo="jpoletti/eph-database",
+                tag="24-2T-20261228",
+                latest_quarter=Quarter.parse("24-2T"),
+                datasets={},
+                assets=infos,
+                is_rebuild=True,
+            )
+            meta["quarters_covered"] = ["24-1T", "24-2T"]
+            meta_path = write_release_metadata(meta, tmp / "metadata.json")
+            disk_before = meta_path.read_text(encoding="utf-8")
+
+            with (
+                patch(
+                    "eph_database.pipeline.build_http_session",
+                    return_value=mock_session,
+                ),
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            ):
+                run_upload(
+                    metadata_file=meta_path,
+                    repo_override="fork/eph-database",
+                    tag_override="24-2T-custom",
+                )
+
+            # Uploaded metadata.json matches overrides; local file untouched
+            parsed_uploaded = json.loads(uploaded_meta["metadata.json"].decode("utf-8"))
+            self.assertEqual(parsed_uploaded["repo"], "fork/eph-database")
+            self.assertEqual(parsed_uploaded["release_tag"], "24-2T-custom")
+            self.assertEqual(meta_path.read_text(encoding="utf-8"), disk_before)
 
 
 class TestTrackedStateFiles(unittest.TestCase):

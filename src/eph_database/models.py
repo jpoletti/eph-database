@@ -136,6 +136,7 @@ class DiscoveryResult:
     catalog_latest: Quarter | None = None
     probed_quarters: list[Quarter] = field(default_factory=list)
     catalog: dict[Quarter, str] = field(default_factory=dict)
+    probe_errors: dict[Quarter, str] = field(default_factory=dict)
 
     @property
     def urls(self) -> dict[Quarter, str]:

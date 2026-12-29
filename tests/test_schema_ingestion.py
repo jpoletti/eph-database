@@ -8,13 +8,11 @@ import zipfile
 import polars as pl
 
 from eph_database.data.merge import (
-    align_and_concat,
     concat_aligned,
     dataframe_to_parquet_bytes,
     dataframe_to_zip_bytes,
-    merge_dataset_from_parquet,
+    merge_dataframe,
     read_release_parquet,
-    read_text_and_merge,
     save_dataframe_as_parquet,
     save_dataframe_as_zip,
 )
@@ -32,7 +30,7 @@ from eph_database.data.quality import (
 )
 from eph_database.data.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
 from eph_database.models import Quarter
-from eph_database.sources.download import extract_release_csvs
+from eph_database.sources.download import extract_release_csv
 
 
 class TestColumnNormalization(unittest.TestCase):
@@ -185,6 +183,81 @@ class TestSafeReadingAndMixedTypes(unittest.TestCase):
                 source_name="26-1T-individual.txt",
             )
 
+    def test_non_finite_floats_and_nan_tokens_handled_safely(self):
+        raw_txt = io.BytesIO(
+            (
+                "CODUSU;ANO4;IX_TOT;IPCF\n"
+                "H1;2025;4;NaN\n"
+                "H2;2025;inf;inf\n"
+                "H3;2025;-Infinity;-inf\n"
+                "H4;2025;2;123,5\n"
+            ).encode("utf-8")
+        )
+        with self.assertLogs("eph_database.data.quality", level=logging.WARNING) as cm:
+            df = read_eph_table(
+                raw_txt,
+                schema=HOGAR_SCHEMA,
+                separator=";",
+                decimal_comma=True,
+                source_name="25-4T-hogar.txt",
+            )
+
+        self.assertEqual(df["IX_TOT"].to_list(), [4, None, None, 2])
+        self.assertEqual(df["IPCF"].to_list(), [None, None, None, 123.5])
+        log_output = "\n".join(cm.output)
+        self.assertIn("IX_TOT", log_output)
+        self.assertIn("IPCF", log_output)
+        # NaN is a null token, so only inf/-inf (2 rows) are coerced in IPCF
+        self.assertIn("converted 2 invalid value(s)", log_output)
+
+        # Unlisted column containing 'inf' must infer as String, not Float64
+        unlisted_txt = io.BytesIO(
+            b"CODUSU;ANO4;UNLISTED_COL\nH1;2025;inf\nH2;2025;1.5\n"
+        )
+        with self.assertLogs("eph_database.data.quality", level=logging.WARNING):
+            inferred = read_eph_table(
+                unlisted_txt,
+                schema=HOGAR_SCHEMA,
+                strict_columns=False,
+            )
+        self.assertEqual(inferred.schema["UNLISTED_COL"], pl.String)
+
+    def test_cp1252_fallback_decodes_accented_spanish_text(self):
+        raw_cp1252 = (
+            "CODUSU;ANO4;IV1_ESP;IV3_ESP\n"
+            "H1;2025;Cabaña;Ladrillo común\n"
+        ).encode("cp1252")
+        with self.assertLogs("eph_database.data.quality", level=logging.WARNING) as cm:
+            df = read_eph_table(
+                io.BytesIO(raw_cp1252),
+                schema=HOGAR_SCHEMA,
+                separator=";",
+                decimal_comma=True,
+                source_name="25-4T-hogar.txt",
+            )
+        self.assertEqual(df["IV1_ESP"].to_list(), ["Cabaña"])
+        self.assertEqual(df["IV3_ESP"].to_list(), ["Ladrillo común"])
+        self.assertTrue(any("cp1252" in line for line in cm.output))
+
+    def test_pp11d_cod_preserves_leading_zeros_as_string(self):
+        raw_txt = io.BytesIO(
+            (
+                "CODUSU;ANO4;PP04D_COD;PP11D_COD\n"
+                "P1;2025;01001;02001\n"
+                "P2;2025;05002;06001\n"
+            ).encode("utf-8")
+        )
+        df = read_eph_table(
+            raw_txt,
+            schema=INDIVIDUAL_SCHEMA,
+            separator=";",
+            decimal_comma=True,
+        )
+        self.assertEqual(df.schema["PP04D_COD"], pl.String)
+        self.assertEqual(df.schema["PP11D_COD"], pl.String)
+        self.assertEqual(df["PP04D_COD"].to_list(), ["01001", "05002"])
+        self.assertEqual(df["PP11D_COD"].to_list(), ["02001", "06001"])
+
 
 class TestAlignAndConcat(unittest.TestCase):
     def test_reconciles_dtype_mismatch_between_old_and_new(self):
@@ -204,7 +277,7 @@ class TestAlignAndConcat(unittest.TestCase):
         )
 
         with self.assertLogs("eph_database.data.merge", level=logging.WARNING):
-            merged = align_and_concat(old_df, new_df, schema=HOGAR_SCHEMA)
+            merged = concat_aligned([old_df, new_df], schema=HOGAR_SCHEMA)
 
         self.assertEqual(merged.schema["IX_TOT"], pl.Int8)
         self.assertEqual(merged["IX_TOT"].to_list(), [3, None, 5])
@@ -219,16 +292,26 @@ class TestAlignAndConcat(unittest.TestCase):
                 "H1,2022,1,50000,05\n"
             ).encode("utf-8")
         )
-        new_txt = [
-            io.BytesIO(
-                (
-                    "CODUSU;ANO4;ITF;GDECIFR;V5_01\n"
-                    "H2;2025;928000;04;2\n"
-                ).encode("utf-8")
-            )
-        ]
+        new_txt = io.BytesIO(
+            (
+                "CODUSU;ANO4;ITF;GDECIFR;V5_01\n"
+                "H2;2025;928000;04;2\n"
+            ).encode("utf-8")
+        )
 
-        merged = read_text_and_merge(old_csv, new_txt, schema=HOGAR_SCHEMA)
+        base_df = read_eph_table(
+            old_csv,
+            schema=HOGAR_SCHEMA,
+            separator=",",
+            decimal_comma=False,
+        )
+        new_df = read_eph_table(
+            new_txt,
+            schema=HOGAR_SCHEMA,
+            separator=";",
+            decimal_comma=True,
+        )
+        merged = merge_dataframe(base_df, [new_df], schema=HOGAR_SCHEMA)
 
         self.assertEqual(merged.height, 2)
         self.assertEqual(merged["ITF"].to_list(), [50000, 928000])
@@ -239,6 +322,8 @@ class TestAlignAndConcat(unittest.TestCase):
     def test_individual_schema_has_expected_key_types(self):
         self.assertEqual(INDIVIDUAL_SCHEMA["CH05"], pl.String)
         self.assertEqual(INDIVIDUAL_SCHEMA["CH15_COD"], pl.String)
+        self.assertEqual(INDIVIDUAL_SCHEMA["PP04D_COD"], pl.String)
+        self.assertEqual(INDIVIDUAL_SCHEMA["PP11D_COD"], pl.String)
         self.assertEqual(INDIVIDUAL_SCHEMA["PP3E_TOT"], pl.Float64)
         self.assertEqual(INDIVIDUAL_SCHEMA["PP3F_TOT"], pl.Float64)
         self.assertEqual(INDIVIDUAL_SCHEMA["P47T"], pl.Int64)
@@ -315,7 +400,10 @@ class TestZipSerialization(unittest.TestCase):
             self.assertIsNone(zf.testzip())
             self.assertEqual(zf.namelist(), ["hogar_data.csv"])
 
-        hogar_csv, ind_csv = extract_release_csvs(hogar_zip, ind_zip)
+        hogar_csv = extract_release_csv(hogar_zip)
+        ind_csv = extract_release_csv(ind_zip)
+        self.assertEqual(hogar_zip.tell(), 0)
+        self.assertEqual(ind_zip.tell(), 0)
         restored_hogar = read_eph_table(
             hogar_csv,
             schema=HOGAR_SCHEMA,
@@ -428,8 +516,9 @@ class TestParquetSerialization(unittest.TestCase):
                 "ITF": pl.Series([999], dtype=pl.Int64),
             }
         )
-        merged = merge_dataset_from_parquet(
-            pq_buf,
+        base_restored = read_release_parquet(pq_buf, schema=HOGAR_SCHEMA)
+        merged = merge_dataframe(
+            base_restored,
             [revised_q2],
             schema=HOGAR_SCHEMA,
             replace_quarters=[Quarter.parse("24-2T")],

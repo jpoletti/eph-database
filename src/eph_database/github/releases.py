@@ -302,18 +302,18 @@ def build_release_notes(
     return "\n".join(lines)
 
 
-def build_initial_release_notes(
+def build_rebuild_release_notes(
     quarters: list[Quarter],
     reports: list[QualityReport] | None = None,
     assets: list[dict[str, object]] | None = None,
 ) -> str:
-    """Format human-readable GitHub Release notes for an initial full backfill."""
+    """Format human-readable GitHub Release notes for a full database rebuild."""
     if not quarters:
         raise ValueError("quarters must not be empty.")
     first = quarters[0].code
     latest = quarters[-1].code
     lines = [
-        f"Initial EPH database release covering **{first}** through "
+        f"Full EPH database rebuild covering **{first}** through "
         f"**{latest}** ({len(quarters)} quarters).",
     ]
     if assets:
@@ -351,9 +351,6 @@ def resolve_github_token(token: str | None = None) -> str:
             "the GITHUB_TOKEN (or GH_TOKEN) environment variable."
         )
     return resolved
-
-
-_resolve_token = resolve_github_token
 
 
 def _github_api_headers(auth_token: str) -> dict[str, str]:
@@ -490,6 +487,70 @@ def _delete_draft_release(
             repo,
             exc,
         )
+
+
+def _request_json_with_retries(
+    client: requests.Session,
+    method: str,
+    url: str,
+    *,
+    json_payload: dict[str, object],
+    headers: dict[str, str],
+    timeout: int,
+    max_retries: int,
+    retry_backoff: float,
+    description: str,
+) -> requests.Response:
+    """Execute a GitHub API JSON ``POST``/``PATCH`` with transient retries."""
+    request_fn = getattr(client, method.lower())
+    attempts = max(1, max_retries + 1)
+
+    for attempt in range(attempts):
+        try:
+            resp = request_fn(
+                url,
+                json=json_payload,
+                headers=headers,
+                timeout=timeout,
+            )
+        except requests.exceptions.RequestException as exc:
+            if attempt < attempts - 1:
+                wait = retry_backoff * (2**attempt)
+                logger.warning(
+                    "%s failed (%s); retrying in %.1fs (%d/%d).",
+                    description,
+                    exc,
+                    wait,
+                    attempt + 1,
+                    attempts - 1,
+                )
+                if wait > 0:
+                    time.sleep(wait)
+                continue
+            raise RuntimeError(
+                f"{description} failed after {attempts} attempt(s): {exc}"
+            ) from exc
+
+        if (
+            resp.status_code in DEFAULT_RETRY_STATUS_CODES
+            and attempt < attempts - 1
+        ):
+            wait = retry_backoff * (2**attempt)
+            logger.warning(
+                "%s returned HTTP %s; retrying in %.1fs (%d/%d).",
+                description,
+                resp.status_code,
+                wait,
+                attempt + 1,
+                attempts - 1,
+            )
+            if wait > 0:
+                time.sleep(wait)
+            continue
+
+        return resp
+
+    raise RuntimeError(f"{description} failed after {attempts} attempt(s).")
 
 
 def _upload_single_asset(
@@ -667,6 +728,10 @@ def publish_release(
     if missing:
         raise FileNotFoundError(f"Release asset(s) not found: {missing}")
 
+    empty_files = [str(p) for p in paths if p.stat().st_size == 0]
+    if empty_files:
+        raise ValueError(f"Release asset file(s) are empty: {empty_files}")
+
     asset_names: list[str] = [p.name for p in paths]
     seen_names: set[str] = set(asset_names)
     if len(seen_names) != len(asset_names):
@@ -740,11 +805,16 @@ def publish_release(
             tag,
             repo,
         )
-        response = client.post(
+        response = _request_json_with_retries(
+            client,
+            "POST",
             create_url,
-            json=draft_payload,
+            json_payload=draft_payload,
             headers=api_headers,
             timeout=timeout,
+            max_retries=upload_retries,
+            retry_backoff=retry_backoff,
+            description=f"Create draft GitHub release '{tag}'",
         )
         if response.status_code not in (200, 201):
             raise RuntimeError(
@@ -813,11 +883,16 @@ def publish_release(
                 release_id,
                 final_make_latest,
             )
-            patch_resp = client.patch(
+            patch_resp = _request_json_with_retries(
+                client,
+                "PATCH",
                 publish_url,
-                json={"draft": False, "make_latest": final_make_latest},
+                json_payload={"draft": False, "make_latest": final_make_latest},
                 headers=api_headers,
                 timeout=timeout,
+                max_retries=upload_retries,
+                retry_backoff=retry_backoff,
+                description=f"Publish GitHub release '{tag}' (draft id={release_id})",
             )
             if patch_resp.status_code not in (200, 201):
                 raise RuntimeError(

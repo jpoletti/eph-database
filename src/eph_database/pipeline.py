@@ -36,7 +36,7 @@ from eph_database.data.quality import (
 )
 from eph_database.data.schemas import HOGAR_SCHEMA, INDIVIDUAL_SCHEMA
 from eph_database.github.releases import (
-    build_initial_release_notes,
+    build_rebuild_release_notes,
     build_rebuild_release_tag,
     build_release_metadata,
     build_release_notes,
@@ -45,6 +45,7 @@ from eph_database.github.releases import (
     publish_release,
     resolve_available_release_tag,
     resolve_github_token,
+    serialize_release_metadata,
     write_release_metadata,
     write_sha256sums,
 )
@@ -81,6 +82,34 @@ from eph_database.sources.manifest import (
 logger = logging.getLogger(__name__)
 
 
+def _detect_indec_outage(
+    discovery: DiscoveryResult,
+    revisions: RevisionCheckResult | None,
+) -> str | None:
+    """Return an outage diagnostic when INDEC appears completely unreachable."""
+    reasons: list[str] = []
+    if (
+        not discovery.catalog_succeeded
+        and discovery.probed_quarters
+        and len(discovery.probe_errors) == len(discovery.probed_quarters)
+    ):
+        reasons.append(
+            f"Layer 1 catalog failed and all {len(discovery.probe_errors)} "
+            f"Layer 2 lookahead probe(s) errored"
+        )
+    if (
+        revisions is not None
+        and revisions.checked_count > 0
+        and len(revisions.failed_checks) == revisions.checked_count
+    ):
+        reasons.append(
+            f"all {revisions.checked_count} tracked revision check(s) failed"
+        )
+    if not reasons:
+        return None
+    return "; ".join(reasons)
+
+
 @dataclass(frozen=True)
 class CheckResult:
     """Outcome of a read-only ``check`` run against INDEC."""
@@ -95,12 +124,25 @@ class CheckResult:
         revised = self.revisions.revised if self.revisions is not None else {}
         return bool(self.discovery.discovered or revised)
 
+    @property
+    def indec_outage_reason(self) -> str | None:
+        """Diagnostic string when INDEC appears completely unreachable."""
+        if self.has_updates:
+            return None
+        return _detect_indec_outage(self.discovery, self.revisions)
+
+    @property
+    def indec_unreachable(self) -> bool:
+        """True when all discovery/revision checks failed to reach INDEC."""
+        return self.indec_outage_reason is not None
+
     def to_dict(self) -> dict[str, object]:
         """Serialize to a JSON-friendly dictionary."""
         revised = self.revisions.revised if self.revisions is not None else {}
         return {
             "last_known_quarter": self.last_known.code,
             "has_updates": self.has_updates,
+            "indec_unreachable": self.indec_unreachable,
             "catalog_succeeded": self.discovery.catalog_succeeded,
             "catalog_count": self.discovery.catalog_count,
             "catalog_latest": (
@@ -108,6 +150,9 @@ class CheckResult:
                 if self.discovery.catalog_latest is not None
                 else None
             ),
+            "probe_errors": {
+                q.code: err for q, err in sorted(self.discovery.probe_errors.items())
+            },
             "new_quarters": [
                 {
                     "quarter": q.code,
@@ -197,16 +242,34 @@ def format_step_summary(
     revised_map = revisions.revised if revisions is not None else {}
 
     if not discovery.discovered and not revised_map:
+        outage_reason = _detect_indec_outage(discovery, revisions)
+        heading = (
+            "## EPH Discovery: Failed — INDEC unreachable"
+            if outage_reason is not None
+            else "## EPH Discovery: No new `.zip` files found"
+        )
+        probe_status = (
+            f"Probed {probed_str} — {len(discovery.probe_errors)} network/HTTP error(s)"
+            if discovery.probe_errors
+            else f"Probed {probed_str} — none available"
+        )
         lines = [
-            "## EPH Discovery: No new `.zip` files found",
+            heading,
             "",
             f"- **Last known quarter**: `{last_known.code}`",
             f"- **Layer 1 (INDEC HTML catalog)**: {catalog_status}",
-            f"- **Layer 2 (fallback URL probe)**: Probed {probed_str} — none available",
+            f"- **Layer 2 (fallback URL probe)**: {probe_status}",
         ]
         if revisions is not None:
             lines.append(
                 f"- **Upstream revision check**: {_format_revision_summary_line(revisions)}"
+            )
+        if outage_reason is not None:
+            lines.extend(
+                [
+                    "",
+                    f"> **Error:** INDEC appears unreachable ({outage_reason}).",
+                ]
             )
         return "\n".join(lines)
 
@@ -613,6 +676,21 @@ def run_pipeline(
         revised_map = revisions.revised if revisions is not None else {}
 
         if not discovery.discovered and not revised_map:
+            outage_reason = _detect_indec_outage(discovery, revisions)
+            if outage_reason is not None:
+                msg = (
+                    f"INDEC appears unreachable ({outage_reason}); aborting "
+                    f"rather than treating this run as up to date."
+                )
+                logger.error("%s", msg)
+                _emit_github_annotation("error", "EPH Discovery Outage", msg)
+                write_github_step_summary(
+                    format_step_summary(
+                        last_known, discovery, revisions=revisions
+                    )
+                )
+                raise RuntimeError(msg)
+
             if (
                 revisions is not None
                 and revisions.metadata_refreshed
@@ -795,9 +873,22 @@ def run_pipeline(
         if hogar_fallback is not None:
             parquet_fallbacks.append(hogar_fallback)
         base_hogar_summary = summarize_dataset(base_hogar, dataset="hogar")
+        hogar_already_in_base = [
+            q for q in new_quarters if q.code in base_hogar_summary.quarters
+        ]
+        if hogar_already_in_base:
+            logger.warning(
+                "Base hogar release already contains incoming quarter(s) %s; "
+                "replacing existing rows to prevent duplicates (state file may "
+                "be behind the latest release).",
+                ", ".join(q.code for q in hogar_already_in_base),
+            )
+        hogar_replace_quarters = sorted(
+            set(revised_quarters) | set(hogar_already_in_base)
+        )
         hogar_dropped = sum(
             base_hogar_summary.rows_per_quarter.get(q.code, 0)
-            for q in revised_quarters
+            for q in hogar_replace_quarters
         )
         hogar_expected_rows = (
             base_hogar.height
@@ -806,14 +897,14 @@ def run_pipeline(
         )
         hogar_expected_quarters = (
             set(base_hogar_summary.quarters)
-            - {q.code for q in revised_quarters}
+            - {q.code for q in hogar_replace_quarters}
         ) | {q.code for q in incoming_quarters}
 
         merged_hogar = merge_dataframe(
             base_hogar,
             new_hogar_dfs,
             schema=HOGAR_SCHEMA,
-            replace_quarters=revised_quarters,
+            replace_quarters=hogar_replace_quarters,
         )
         del base_hogar, new_hogar_dfs
         hogar_post_report = validate_merged_dataset(
@@ -862,22 +953,36 @@ def run_pipeline(
         if ind_fallback is not None:
             parquet_fallbacks.append(ind_fallback)
         base_ind_summary = summarize_dataset(base_ind, dataset="individual")
+        ind_already_in_base = [
+            q for q in new_quarters if q.code in base_ind_summary.quarters
+        ]
+        if ind_already_in_base:
+            logger.warning(
+                "Base individual release already contains incoming quarter(s) %s; "
+                "replacing existing rows to prevent duplicates (state file may "
+                "be behind the latest release).",
+                ", ".join(q.code for q in ind_already_in_base),
+            )
+        ind_replace_quarters = sorted(
+            set(revised_quarters) | set(ind_already_in_base)
+        )
         ind_dropped = sum(
             base_ind_summary.rows_per_quarter.get(q.code, 0)
-            for q in revised_quarters
+            for q in ind_replace_quarters
         )
         ind_expected_rows = (
             base_ind.height - ind_dropped + sum(df.height for df in new_ind_dfs)
         )
         ind_expected_quarters = (
-            set(base_ind_summary.quarters) - {q.code for q in revised_quarters}
+            set(base_ind_summary.quarters)
+            - {q.code for q in ind_replace_quarters}
         ) | {q.code for q in incoming_quarters}
 
         merged_ind = merge_dataframe(
             base_ind,
             new_ind_dfs,
             schema=INDIVIDUAL_SCHEMA,
-            replace_quarters=revised_quarters,
+            replace_quarters=ind_replace_quarters,
         )
         del base_ind, new_ind_dfs
         ind_post_report = validate_merged_dataset(
@@ -1183,7 +1288,7 @@ def run_rebuild(
 
         release_url: str | None = None
         if not skip_upload:
-            notes = build_initial_release_notes(
+            notes = build_rebuild_release_notes(
                 quarters, reports=reports, assets=asset_infos
             )
             result = publish_release(
@@ -1276,14 +1381,22 @@ def run_upload(
     checksums_path = base_dir / cfg.checksums_file.name
     if checksums_path.is_file():
         asset_paths.append(checksums_path)
-    asset_paths.append(meta_path)
+
+    asset_buffers: dict[str, bytes] = {}
+    if repo != meta.get("repo") or tag != meta.get("release_tag"):
+        effective_meta = {**meta, "repo": repo, "release_tag": tag}
+        asset_buffers[meta_path.name] = serialize_release_metadata(
+            effective_meta
+        )
+    else:
+        asset_paths.append(meta_path)
 
     quarters_covered = [
         Quarter.parse(code) for code in meta.get("quarters_covered", [])
     ]
     latest_quarter = Quarter.parse(str(meta["latest_quarter"]))
     if meta.get("release_type") == "rebuild":
-        notes = build_initial_release_notes(
+        notes = build_rebuild_release_notes(
             quarters_covered, assets=assets_meta
         )
     else:
@@ -1307,6 +1420,7 @@ def run_upload(
             repo=repo,
             tag=tag,
             asset_paths=asset_paths,
+            asset_buffers=asset_buffers or None,
             notes=notes,
             draft=draft,
             make_latest=not draft,

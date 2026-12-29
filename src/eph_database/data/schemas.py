@@ -26,9 +26,15 @@ Notes on minor INDEC PDF discrepancies:
   hours in the PDF, but INDEC's 2020-2T through 2021-3T microdata contain
   fractional values (e.g. ``47.5``, ``22.4``); typed as ``pl.Float64`` to
   preserve them without coercing to null.
+- ``PP11D_COD`` (CNO occupation code for unemployed respondents) is listed as
+  N(5) in Personas (p. 29) while ``PP04D_COD`` (same 5-digit CNO code for
+  employed respondents) is C(5); both are typed as ``pl.String`` to preserve
+  significant leading zeros (e.g. ``"01001"``, ``"02001"``).
 - ``CH05`` (birth date, ``date`` in PDF) is kept as ``pl.String`` to preserve
   INDEC's ``dd/mm/yyyy`` strings and placeholder dates without data loss.
 """
+
+from __future__ import annotations
 
 import polars as pl
 
@@ -335,7 +341,7 @@ INDIVIDUAL_SCHEMA: dict[str, pl.DataType] = {
     "PP11B2_DIA": pl.Int8,
     "PP11C": pl.Int8,
     "PP11C99": pl.Int8,
-    "PP11D_COD": pl.Int32,
+    "PP11D_COD": pl.String,
     "PP11G_ANO": pl.Int8,
     "PP11G_MES": pl.Int8,
     "PP11G_DIA": pl.Int8,

@@ -1,4 +1,6 @@
 /data/
+.venv/
+venv/
 .vscode
 .ipynb_checkpoints
 __pycache__

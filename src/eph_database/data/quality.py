@@ -16,10 +16,11 @@ from eph_database.models import QualityReport, Quarter
 
 logger = logging.getLogger(__name__)
 
-_NULL_TOKENS: tuple[str, ...] = ("", "NA", "N/A", "NS/NR", "NULL", "NONE")
+_NULL_TOKENS: tuple[str, ...] = ("", "NA", "N/A", "NS/NR", "NULL", "NONE", "NAN")
 _INTEGER_DTYPES: frozenset[pl.DataType] = frozenset(
     {pl.Int8, pl.Int16, pl.Int32, pl.Int64}
 )
+_FLOAT_DTYPES: frozenset[pl.DataType] = frozenset({pl.Float32, pl.Float64})
 
 REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "hogar": ("CODUSU", "NRO_HOGAR", "ANO4", "TRIMESTRE"),
@@ -174,8 +175,20 @@ def _cast_cleaned_expr(col_name: str, target_dtype: pl.DataType) -> pl.Expr:
         return (
             pl.when(as_int.is_not_null())
             .then(as_int)
-            .when(as_float.is_not_null() & (as_float == as_float.floor()))
+            .when(
+                as_float.is_not_null()
+                & as_float.is_finite()
+                & (as_float == as_float.floor())
+            )
             .then(as_float.cast(target_dtype, strict=False))
+            .otherwise(None)
+            .alias(col_name)
+        )
+    if target_dtype in _FLOAT_DTYPES:
+        as_float = pl.col(col_name).cast(target_dtype, strict=False)
+        return (
+            pl.when(as_float.is_finite())
+            .then(as_float)
             .otherwise(None)
             .alias(col_name)
         )
@@ -197,7 +210,8 @@ def _infer_unknown_column_dtype(
         return pl.String
     if non_null.cast(pl.Int64, strict=False).null_count() == 0:
         return pl.Int64
-    if non_null.cast(pl.Float64, strict=False).null_count() == 0:
+    as_float = non_null.cast(pl.Float64, strict=False)
+    if as_float.null_count() == 0 and bool(as_float.is_finite().all()):
         return pl.Float64
     return pl.String
 
@@ -257,6 +271,52 @@ def _cast_dataframe_safely(
     return casted_df, coerced_nulls
 
 
+def _read_csv_with_encoding_fallback(
+    source,
+    *,
+    separator: str,
+    source_name: str,
+) -> pl.DataFrame:
+    """Read a CSV/TXT source as UTF-8, falling back to Windows-1252 on invalid UTF-8."""
+    if isinstance(source, io.BytesIO):
+        source.seek(0)
+    try:
+        return pl.read_csv(
+            source,
+            separator=separator,
+            infer_schema=False,
+            truncate_ragged_lines=True,
+        )
+    except pl.exceptions.ComputeError as exc:
+        err_text = str(exc).lower()
+        if "utf-8" not in err_text and "utf8" not in err_text:
+            raise
+        if isinstance(source, io.BytesIO):
+            source.seek(0)
+            raw_bytes = source.getvalue()
+        elif isinstance(source, (bytes, bytearray)):
+            raw_bytes = bytes(source)
+        elif isinstance(source, (str, Path)):
+            raw_bytes = Path(source).read_bytes()
+        else:
+            raise
+
+        label = f" '{source_name}'" if source_name else ""
+        logger.warning(
+            "Source%s is not valid UTF-8 (%s); retrying with Windows-1252 "
+            "(cp1252) decoding.",
+            label,
+            exc,
+        )
+        decoded = raw_bytes.decode("cp1252", errors="replace")
+        return pl.read_csv(
+            io.BytesIO(decoded.encode("utf-8")),
+            separator=separator,
+            infer_schema=False,
+            truncate_ragged_lines=True,
+        )
+
+
 def _read_eph_table_with_stats(
     source,
     schema: dict[str, pl.DataType],
@@ -268,14 +328,10 @@ def _read_eph_table_with_stats(
     strict_columns: bool = True,
 ) -> tuple[pl.DataFrame, dict[str, str], dict[str, int]]:
     """Internal reader returning ``(df, renamed_columns, coerced_nulls)``."""
-    if isinstance(source, io.BytesIO):
-        source.seek(0)
-
-    df = pl.read_csv(
+    df = _read_csv_with_encoding_fallback(
         source,
         separator=separator,
-        infer_schema=False,
-        truncate_ragged_lines=True,
+        source_name=source_name,
     )
 
     # Drop unnamed columns (e.g. trailing delimiter artifacts)

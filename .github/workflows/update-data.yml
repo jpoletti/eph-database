@@ -75,7 +75,7 @@ jobs:
         run: |
           set -o pipefail
           if [ "$INPUT_REBUILD" = "true" ]; then
-            ARGS=(rebuild)
+            ARGS=(rebuild --repo "$GITHUB_REPOSITORY")
             if [ -n "$INPUT_START_QUARTER" ]; then
               ARGS+=(--start-quarter "$INPUT_START_QUARTER")
             fi
@@ -86,7 +86,7 @@ jobs:
               ARGS+=(--tag "$INPUT_TAG")
             fi
           else
-            ARGS=(update)
+            ARGS=(update --repo "$GITHUB_REPOSITORY")
             if [ "$INPUT_SKIP_REVISION_CHECK" = "true" ]; then
               ARGS+=(--skip-revision-check)
             fi
@@ -114,12 +114,13 @@ jobs:
 
           git commit -m "Update EPH state (latest: $(cat last_known_quarter.txt))" 2>&1 | tee -a /tmp/pipeline.log
           for attempt in 1 2 3; do
-            git pull --rebase --autostash origin main 2>&1 | tee -a /tmp/pipeline.log
-            if git push 2>&1 | tee -a /tmp/pipeline.log; then
+            if git pull --rebase --autostash origin main 2>&1 | tee -a /tmp/pipeline.log \
+              && git push 2>&1 | tee -a /tmp/pipeline.log; then
               echo "committed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "git push failed on attempt ${attempt}; retrying after rebase..." | tee -a /tmp/pipeline.log
+            git rebase --abort 2>/dev/null || true
+            echo "git pull/push failed on attempt ${attempt}; retrying..." | tee -a /tmp/pipeline.log
             sleep 2
           done
           echo "Failed to push updated state after 3 attempts." | tee -a /tmp/pipeline.log >&2

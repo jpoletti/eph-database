@@ -251,6 +251,11 @@ def main(argv: list[str] | None = None) -> None:
                 f"Revised quarters ({len(rev_codes)}): "
                 f"{', '.join(rev_codes) if rev_codes else 'none'}"
             )
+            if result.indec_outage_reason is not None:
+                print(
+                    f"Warning: INDEC appears unreachable "
+                    f"({result.indec_outage_reason})."
+                )
         return
 
     if args.command == "populate-manifest":
