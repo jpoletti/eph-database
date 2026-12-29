@@ -4,9 +4,10 @@ import io
 import json
 import logging
 import os
+from pathlib import Path
+import re
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 import zipfile
 
@@ -76,6 +77,7 @@ from eph_database.sources.discovery import (
     is_zip_available,
     parse_indec_catalog_html,
     parse_quarter_from_filename,
+    read_last_known_quarter,
 )
 from eph_database.sources.download import (
     download_new_zips,
@@ -2351,6 +2353,16 @@ class TestCliAndNewSubcommands(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             parse_args(["--rebuild"])
 
+    def test_parse_args_preserves_verbose_before_and_after_subcommand(self):
+        self.assertFalse(parse_args(["check"]).verbose)
+        self.assertTrue(parse_args(["-v", "check"]).verbose)
+        self.assertTrue(parse_args(["check", "-v"]).verbose)
+        self.assertTrue(parse_args(["--verbose", "update", "--dry-run"]).verbose)
+        self.assertTrue(parse_args(["update", "--dry-run", "--verbose"]).verbose)
+        self.assertTrue(parse_args(["-v", "rebuild", "--dry-run"]).verbose)
+        self.assertTrue(parse_args(["-v", "populate-manifest"]).verbose)
+        self.assertTrue(parse_args(["-v", "upload", "--dry-run"]).verbose)
+
     def test_run_check_is_read_only_and_serializes_summary(self):
         q1 = Quarter.parse("24-1T")
         q2 = Quarter.parse("24-2T")
@@ -2425,6 +2437,202 @@ class TestCliAndNewSubcommands(unittest.TestCase):
             hogar_pq.write_bytes(b"TAMPERED")
             with self.assertRaises(QualityCheckError):
                 run_upload(metadata_file=meta_path, dry_run=True)
+
+    def test_run_upload_includes_revised_quarters_in_release_notes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            hogar_pq = tmp / "hogar_data.parquet"
+            hogar_pq.write_bytes(b"PAR1fake-hogarPAR1")
+            _, infos = write_sha256sums([hogar_pq], tmp / "SHA256SUMS.txt")
+            meta = build_release_metadata(
+                repo="jpoletti/eph-database",
+                tag="26-2T-20261228",
+                latest_quarter=Quarter.parse("26-2T"),
+                datasets={},
+                assets=infos,
+                revised_quarters=[Quarter.parse("24-2T"), Quarter.parse("24-4T")],
+            )
+            meta_path = write_release_metadata(meta, tmp / "metadata.json")
+
+            res = run_upload(metadata_file=meta_path, dry_run=True)
+            body = res["payload"]["body"]
+            self.assertIn("updated through **26-2T**", body)
+            self.assertIn(
+                "Revised quarter(s) (upstream INDEC corrections): 24-2T, 24-4T.",
+                body,
+            )
+
+    def test_start_after_end_quarter_fails_fast_without_http(self):
+        with patch(
+            "eph_database.pipeline.build_http_session"
+        ) as mock_pipeline_session:
+            with self.assertRaises(ValueError):
+                run_rebuild(
+                    start_quarter="26-2T",
+                    end_quarter="25-1T",
+                    dry_run=True,
+                )
+            mock_pipeline_session.assert_not_called()
+
+        with patch(
+            "eph_database.sources.manifest.build_http_session"
+        ) as mock_manifest_session:
+            with self.assertRaises(ValueError):
+                populate_manifest("25-1T", start_quarter="26-2T")
+            mock_manifest_session.assert_not_called()
+
+        with self.assertRaises(ValueError):
+            build_quarter_urls("25-1T", start_quarter="26-2T", use_catalog=False)
+
+    def test_run_rebuild_writes_step_summary_on_quality_failure(self):
+        q1 = Quarter.parse("24-1T")
+        z1 = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH1;1;2024;1\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH1;1;1;2024;1\n",
+        )
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.get.side_effect = lambda url, **kwargs: (
+            _make_response(
+                200, headers={"Content-Type": "application/zip"}, content=z1
+            )
+            if url == q1.indec_url()
+            else _make_response(404)
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            summary_file = tmp / "step_summary.md"
+            cfg = PipelineConfig(
+                state_file=tmp / "last_known_quarter.txt",
+                manifest_file=tmp / "quarters_manifest.json",
+                hogar_zip=tmp / "hogar_data.zip",
+                hogar_parquet=tmp / "hogar_data.parquet",
+                individual_zip=tmp / "individual_data.zip",
+                individual_parquet=tmp / "individual_data.parquet",
+                checksums_file=tmp / "SHA256SUMS.txt",
+                metadata_file=tmp / "metadata.json",
+                min_hogar_rows=50,
+                min_individual_rows=1,
+            )
+            with (
+                patch(
+                    "eph_database.pipeline.build_http_session",
+                    return_value=mock_session,
+                ),
+                patch.dict(
+                    os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}
+                ),
+            ):
+                with self.assertRaises(QualityCheckError):
+                    run_rebuild(
+                        cfg,
+                        start_quarter="24-1T",
+                        end_quarter="24-1T",
+                        dry_run=True,
+                        delay=0.0,
+                    )
+
+            summary_md = summary_file.read_text(encoding="utf-8")
+            self.assertIn("EPH Full Rebuild", summary_md)
+            self.assertIn("FAILED", summary_md)
+
+    def test_run_pipeline_writes_step_summary_on_post_merge_failure(self):
+        q1 = Quarter.parse("24-1T")
+        q2 = Quarter.parse("24-2T")
+
+        # Base release contains a null ANO4, which fails validate_merged_dataset
+        bad_base_hogar = pl.DataFrame(
+            {
+                "CODUSU": ["H1"],
+                "NRO_HOGAR": pl.Series([1], dtype=pl.Int8),
+                "ANO4": pl.Series([None], dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1], dtype=pl.Int8),
+            }
+        )
+        bad_hogar_pq = dataframe_to_parquet_bytes(bad_base_hogar).getvalue()
+        q2_zip = _make_indec_zip_bytes(
+            hogar_content=b"CODUSU;NRO_HOGAR;ANO4;TRIMESTRE\nH2;1;2024;2\n",
+            ind_content=b"CODUSU;NRO_HOGAR;COMPONENTE;ANO4;TRIMESTRE\nH2;1;1;2024;2\n",
+        )
+
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        mock_session.head.side_effect = lambda url, **kwargs: (
+            _make_response(200, headers={"Content-Type": "application/zip"})
+            if url == q2.indec_url()
+            else _make_response(404)
+        )
+        mock_session.get.side_effect = lambda url, **kwargs: (
+            _make_response(
+                200, headers={"Content-Type": "application/zip"}, content=q2_zip
+            )
+            if url == q2.indec_url()
+            else (
+                _make_response(200, content=bad_hogar_pq)
+                if url.endswith("/hogar_data.parquet")
+                else _make_response(404)
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_file = tmp / "last_known_quarter.txt"
+            summary_file = tmp / "step_summary.md"
+            state_file.write_text(q1.code, encoding="utf-8")
+            cfg = PipelineConfig(
+                state_file=state_file,
+                manifest_file=tmp / "quarters_manifest.json",
+                hogar_zip=tmp / "hogar_data.zip",
+                hogar_parquet=tmp / "hogar_data.parquet",
+                individual_zip=tmp / "individual_data.zip",
+                individual_parquet=tmp / "individual_data.parquet",
+                checksums_file=tmp / "SHA256SUMS.txt",
+                metadata_file=tmp / "metadata.json",
+                lookahead_quarters=1,
+                min_hogar_rows=1,
+                min_individual_rows=1,
+            )
+            with (
+                patch(
+                    "eph_database.pipeline.build_http_session",
+                    return_value=mock_session,
+                ),
+                patch.dict(
+                    os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}
+                ),
+            ):
+                with self.assertRaises(QualityCheckError):
+                    run_pipeline(cfg, dry_run=True, check_revisions=False)
+
+            summary_md = summary_file.read_text(encoding="utf-8")
+            self.assertIn("Data quality checks**: FAILED", summary_md)
+
+
+class TestTrackedStateFiles(unittest.TestCase):
+    def test_tracked_state_and_manifest_are_valid_and_consistent(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        state_file = repo_root / "last_known_quarter.txt"
+        manifest_file = repo_root / "quarters_manifest.json"
+
+        self.assertTrue(state_file.is_file())
+        self.assertTrue(manifest_file.is_file())
+
+        last_known = read_last_known_quarter(state_file)
+        manifest = read_manifest(manifest_file)
+
+        self.assertGreater(len(manifest), 0)
+        self.assertIn(last_known, manifest)
+        self.assertEqual(max(manifest), last_known)
+
+        sha256_re = re.compile(r"^[0-9a-f]{64}$")
+        for quarter, fp in manifest.items():
+            self.assertTrue(fp.url.startswith("https://"), quarter.code)
+            self.assertRegex(fp.zip_sha256, sha256_re)
+            self.assertRegex(fp.hogar_txt_sha256, sha256_re)
+            self.assertRegex(fp.individual_txt_sha256, sha256_re)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Automated pipeline maintaining Argentina's INDEC EPH microdata as GitHub Releases."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = [
     "polars>=1.0,<3",
     "requests>=2.31,<3",
@@ -33,12 +33,12 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.ruff]
-target-version = "py314"
+target-version = "py312"
 line-length = 88
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "B", "UP"]
+select = ["E", "F", "B", "I", "UP"]
 ignore = [
     "E501",  # Line length is enforced organically; long URLs/messages are kept readable
 ]

@@ -627,6 +627,11 @@ def build_quarter_urls(
         if isinstance(last_quarter, Quarter)
         else Quarter.parse(last_quarter)
     )
+    if start > end:
+        raise ValueError(
+            f"start_quarter ({start.code}) must not be after "
+            f"end_quarter ({end.code})."
+        )
     quarters = start.range_to(end)
     catalog = fetch_indec_catalog_urls(session=session) if use_catalog else {}
     return {q: catalog.get(q, q.indec_url()) for q in quarters}

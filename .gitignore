@@ -1,4 +1,4 @@
-data
+/data/
 .vscode
 .ipynb_checkpoints
 __pycache__
@@ -13,4 +13,3 @@ hogar_data.parquet
 individual_data.parquet
 SHA256SUMS.txt
 metadata.json
-

@@ -57,13 +57,16 @@ def _add_common_publish_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_verbose_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Enable debug logging.",
-    )
+def _add_verbose_arg(
+    parser: argparse.ArgumentParser, *, suppress_default: bool = False
+) -> None:
+    kwargs: dict[str, object] = {
+        "action": "store_true",
+        "help": "Enable debug logging.",
+    }
+    if suppress_default:
+        kwargs["default"] = argparse.SUPPRESS
+    parser.add_argument("-v", "--verbose", **kwargs)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -90,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_state_args(update_p)
     _add_common_publish_args(update_p)
-    _add_verbose_arg(update_p)
+    _add_verbose_arg(update_p, suppress_default=True)
     update_p.add_argument(
         "--skip-revision-check",
         action="store_true",
@@ -104,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_state_args(rebuild_p)
     _add_common_publish_args(rebuild_p)
-    _add_verbose_arg(rebuild_p)
+    _add_verbose_arg(rebuild_p, suppress_default=True)
     rebuild_p.add_argument(
         "--start-quarter",
         default="16-2T",
@@ -133,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read-only check for new INDEC quarters and historical revisions.",
     )
     _add_common_state_args(check_p)
-    _add_verbose_arg(check_p)
+    _add_verbose_arg(check_p, suppress_default=True)
     check_p.add_argument(
         "--skip-revision-check",
         action="store_true",
@@ -152,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bootstrap quarters_manifest.json by streaming and hashing historical INDEC ZIPs.",
     )
     _add_common_state_args(pop_p)
-    _add_verbose_arg(pop_p)
+    _add_verbose_arg(pop_p, suppress_default=True)
     pop_p.add_argument(
         "--start-quarter",
         default="16-2T",
@@ -175,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
         "upload",
         help="Upload already-built local release assets using metadata.json.",
     )
-    _add_verbose_arg(upload_p)
+    _add_verbose_arg(upload_p, suppress_default=True)
     upload_p.add_argument(
         "--metadata-file",
         type=Path,

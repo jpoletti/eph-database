@@ -24,6 +24,7 @@ from eph_database.data.quality import (
     normalize_column_name,
     read_and_validate_eph_table,
     read_eph_table,
+    validate_cross_table_by_quarter,
     validate_merged_dataset,
     validate_new_table,
     validate_quarter_pair,
@@ -547,6 +548,57 @@ class TestExpandedQualityGatesAndConcat(unittest.TestCase):
         ratio_fail = validate_quarter_pair(hogar, too_few_ind, quarter=q)
         self.assertFalse(ratio_fail.passed)
         self.assertIn("fewer rows than hogar", ratio_fail.errors[0])
+
+    def test_validate_cross_table_by_quarter_catches_single_bad_quarter(self):
+        # 24-1T: 100 clean households, 200 matching individuals (0% orphans)
+        # 24-2T: 2 households, 2 individuals with 1 orphan (50% orphans in 24-2T,
+        #        but only 1/202 = 0.49% globally, which would pass a global check!)
+        hogar = pl.DataFrame(
+            {
+                "CODUSU": [f"H1_{i}" for i in range(100)] + ["H2_0", "H2_1"],
+                "NRO_HOGAR": pl.Series([1] * 102, dtype=pl.Int8),
+                "ANO4": pl.Series([2024] * 102, dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1] * 100 + [2, 2], dtype=pl.Int8),
+            }
+        )
+        ind = pl.DataFrame(
+            {
+                "CODUSU": (
+                    [f"H1_{i}" for i in range(100)]
+                    + [f"H1_{i}" for i in range(100)]
+                    + ["H2_0", "ORPHAN_Q2"]
+                ),
+                "NRO_HOGAR": pl.Series([1] * 202, dtype=pl.Int8),
+                "COMPONENTE": pl.Series(
+                    [1] * 100 + [2] * 100 + [1, 1], dtype=pl.Int8
+                ),
+                "ANO4": pl.Series([2024] * 202, dtype=pl.Int16),
+                "TRIMESTRE": pl.Series([1] * 200 + [2, 2], dtype=pl.Int8),
+            }
+        )
+        report = validate_cross_table_by_quarter(
+            hogar,
+            ind,
+            hogar_rows_per_quarter={"24-1T": 100, "24-2T": 2},
+            source_name="rebuild-cross-table",
+            max_orphan_ratio=0.01,
+        )
+        self.assertFalse(report.passed)
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn("Quarter 24-2T", report.errors[0])
+        self.assertIn("50.00%", report.errors[0])
+
+        # Also verifies per-quarter individual < hogar failure without duplicates
+        low_ind_report = validate_cross_table_by_quarter(
+            hogar,
+            ind.filter(pl.col("TRIMESTRE") == 1),
+            hogar_rows_per_quarter={"24-1T": 100, "24-2T": 2},
+            source_name="rebuild-cross-table",
+        )
+        self.assertFalse(low_ind_report.passed)
+        self.assertEqual(len(low_ind_report.errors), 1)
+        self.assertIn("Quarter 24-2T", low_ind_report.errors[0])
+        self.assertIn("fewer rows than hogar", low_ind_report.errors[0])
 
     def test_validate_merged_dataset_checks_accounting_and_quarters(self):
         merged = pl.DataFrame(

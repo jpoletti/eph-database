@@ -435,12 +435,28 @@ def populate_manifest(
     hashing each quarter's ZIP sequentially and discarding its buffer
     immediately so peak RAM stays around one ZIP (~3 MB).
     """
+    start_q = (
+        start_quarter
+        if isinstance(start_quarter, Quarter)
+        else Quarter.parse(start_quarter)
+    )
+    end_q = (
+        end_quarter
+        if isinstance(end_quarter, Quarter)
+        else Quarter.parse(end_quarter)
+    )
+    if start_q > end_q:
+        raise ValueError(
+            f"start_quarter ({start_q.code}) must not be after "
+            f"end_quarter ({end_q.code})."
+        )
+
     own_session = session is None
     client = session or build_http_session()
     try:
         quarter_urls = build_quarter_urls(
-            end_quarter,
-            start_quarter=start_quarter,
+            end_q,
+            start_quarter=start_q,
             use_catalog=use_catalog,
             session=client,
         )

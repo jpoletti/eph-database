@@ -236,20 +236,23 @@ def build_release_notes(
     reports: list[QualityReport] | None = None,
     discovered: dict[Quarter, DiscoveredQuarter] | None = None,
     revised: dict[Quarter, RevisedQuarter] | None = None,
+    revised_quarters: list[Quarter] | None = None,
     latest_quarter: Quarter | None = None,
     assets: list[dict[str, object]] | None = None,
 ) -> str:
     """Format human-readable GitHub Release notes for an update or revision."""
     revised_map = revised or {}
+    all_revised = sorted(set(revised_map) | set(revised_quarters or []))
     if latest_quarter is not None:
         latest = latest_quarter.code
     elif new_quarters:
         latest = new_quarters[-1].code
-    elif revised_map:
-        latest = max(revised_map).code
+    elif all_revised:
+        latest = all_revised[-1].code
     else:
         raise ValueError(
-            "At least one of new_quarters, revised, or latest_quarter must be provided."
+            "At least one of new_quarters, revised, revised_quarters, or "
+            "latest_quarter must be provided."
         )
 
     lines = [f"EPH data updated through **{latest}**."]
@@ -258,8 +261,8 @@ def build_release_notes(
         added = ", ".join(q.code for q in new_quarters)
         lines.extend(["", f"Newly added quarter(s): {added}."])
 
-    if revised_map:
-        revised_codes = ", ".join(q.code for q in sorted(revised_map))
+    if all_revised:
+        revised_codes = ", ".join(q.code for q in all_revised)
         lines.extend(
             [
                 "",

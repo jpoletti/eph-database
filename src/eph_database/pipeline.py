@@ -29,6 +29,7 @@ from eph_database.data.quality import (
     QualityCheckError,
     read_and_validate_eph_table,
     read_eph_table,
+    validate_cross_table_by_quarter,
     validate_merged_dataset,
     validate_quarter_pair,
     verify_parquet_file,
@@ -302,6 +303,67 @@ def format_step_summary(
             else f"PASSED ({len(reports)}/{len(reports)} check(s))"
         )
         lines.append(f"- **Data quality checks**: {status_text}")
+
+    if assets:
+        lines.extend(
+            [
+                "",
+                "### Release Assets",
+                "",
+                "| Asset | Size | SHA-256 |",
+                "| --- | ---: | --- |",
+            ]
+        )
+        for item in sorted(assets, key=lambda entry: str(entry["name"])):
+            size_mb = int(item["size_bytes"]) / (1024 * 1024)
+            sha_short = str(item["sha256"])[:12]
+            lines.append(
+                f"| `{item['name']}` | {size_mb:.2f} MB | `{sha_short}...` |"
+            )
+
+    return "\n".join(lines)
+
+
+def format_rebuild_step_summary(
+    start_q: Quarter,
+    end_q: Quarter,
+    quarters_count: int,
+    *,
+    reports: list[QualityReport],
+    release_tag: str | None = None,
+    assets: list[dict[str, object]] | None = None,
+    release_url: str | None = None,
+    dry_run: bool = False,
+    draft: bool = False,
+    skip_upload: bool = False,
+) -> str:
+    """Build a Markdown summary for a full rebuild run."""
+    failed = [r for r in reports if not r.passed]
+    status_text = (
+        f"FAILED ({len(failed)}/{len(reports)} check(s) failed)"
+        if failed
+        else f"PASSED ({len(reports)}/{len(reports)} check(s))"
+    )
+    lines = [
+        f"## EPH Full Rebuild: `{start_q.code}` -> `{end_q.code}` ({quarters_count} quarters)",
+        "",
+    ]
+    if release_tag:
+        lines.append(f"- **Release tag**: `{release_tag}`")
+    lines.append(f"- **Data quality checks**: {status_text}")
+
+    if release_url:
+        lines.append(f"- **GitHub Release**: {release_url}")
+    elif dry_run:
+        lines.append(
+            "- **Run mode**: `dry-run` (no release uploaded or state updated)"
+        )
+    elif draft:
+        lines.append("- **Run mode**: `draft` (state file not updated)")
+    elif skip_upload:
+        lines.append(
+            "- **Run mode**: `skip-upload` (built local release assets only)"
+        )
 
     if assets:
         lines.extend(
@@ -762,7 +824,20 @@ def run_pipeline(
         )
         logger.info("\n%s", hogar_post_report.summary())
         reports.append(hogar_post_report)
-        _assert_reports_passed([hogar_post_report], context="update")
+        if not hogar_post_report.passed:
+            write_github_step_summary(
+                format_step_summary(
+                    last_known,
+                    discovery,
+                    revisions=revisions,
+                    reports=reports,
+                    parquet_fallbacks=parquet_fallbacks,
+                    dry_run=dry_run,
+                    draft=draft,
+                    skip_upload=skip_upload,
+                )
+            )
+            _assert_reports_passed([hogar_post_report], context="update")
 
         dataset_summaries["hogar"] = summarize_dataset(
             merged_hogar, dataset="hogar"
@@ -813,7 +888,20 @@ def run_pipeline(
         )
         logger.info("\n%s", ind_post_report.summary())
         reports.append(ind_post_report)
-        _assert_reports_passed([ind_post_report], context="update")
+        if not ind_post_report.passed:
+            write_github_step_summary(
+                format_step_summary(
+                    last_known,
+                    discovery,
+                    revisions=revisions,
+                    reports=reports,
+                    parquet_fallbacks=parquet_fallbacks,
+                    dry_run=dry_run,
+                    draft=draft,
+                    skip_upload=skip_upload,
+                )
+            )
+            _assert_reports_passed([ind_post_report], context="update")
 
         dataset_summaries["individual"] = summarize_dataset(
             merged_ind, dataset="individual"
@@ -924,9 +1012,6 @@ def run_rebuild(
     cfg = config or PipelineConfig()
     persist_state = not dry_run and not draft and not skip_upload
 
-    if not dry_run and not skip_upload:
-        resolve_github_token()
-
     start_q = (
         start_quarter
         if isinstance(start_quarter, Quarter)
@@ -940,6 +1025,15 @@ def run_rebuild(
         )
     else:
         end_q = read_last_known_quarter(cfg.state_file)
+
+    if start_q > end_q:
+        raise ValueError(
+            f"start_quarter ({start_q.code}) must not be after "
+            f"end_quarter ({end_q.code})."
+        )
+
+    if not dry_run and not skip_upload:
+        resolve_github_token()
 
     logger.info(
         "Rebuilding EPH database from %s through %s", start_q.code, end_q.code
@@ -980,6 +1074,24 @@ def run_rebuild(
             raise ValueError("ZIP validation failed:\n" + "\n".join(zip_errors))
 
         dataset_summaries: dict[str, DatasetSummary] = {}
+        reports: list[QualityReport] = []
+
+        def _fail_if_any_failed(
+            stage_reports: list[QualityReport], *, context: str
+        ) -> None:
+            if any(not r.passed for r in stage_reports):
+                write_github_step_summary(
+                    format_rebuild_step_summary(
+                        start_q,
+                        end_q,
+                        len(quarters),
+                        reports=reports,
+                        dry_run=dry_run,
+                        draft=draft,
+                        skip_upload=skip_upload,
+                    )
+                )
+                _assert_reports_passed(stage_reports, context=context)
 
         hogar_df, hogar_reports = build_dataset_from_zips(
             zip_files,
@@ -987,7 +1099,8 @@ def run_rebuild(
             schema=HOGAR_SCHEMA,
             min_rows=cfg.min_hogar_rows,
         )
-        _assert_reports_passed(hogar_reports, context="rebuild (hogar)")
+        reports.extend(hogar_reports)
+        _fail_if_any_failed(hogar_reports, context="rebuild (hogar)")
         hogar_post = validate_merged_dataset(
             hogar_df,
             dataset="hogar",
@@ -995,9 +1108,9 @@ def run_rebuild(
             expected_row_count=sum(r.row_count for r in hogar_reports),
         )
         logger.info("\n%s", hogar_post.summary())
-        _assert_reports_passed([hogar_post], context="rebuild (hogar post-merge)")
+        reports.append(hogar_post)
+        _fail_if_any_failed([hogar_post], context="rebuild (hogar post-merge)")
 
-        hogar_total_rows = hogar_df.height
         hogar_keys = hogar_df.select(list(CROSS_TABLE_JOIN_KEYS)).unique()
         dataset_summaries["hogar"] = summarize_dataset(hogar_df, dataset="hogar")
         save_dataframe_as_parquet(hogar_df, cfg.hogar_parquet)
@@ -1016,7 +1129,8 @@ def run_rebuild(
             min_rows=cfg.min_individual_rows,
         )
         del zip_files
-        _assert_reports_passed(ind_reports, context="rebuild (individual)")
+        reports.extend(ind_reports)
+        _fail_if_any_failed(ind_reports, context="rebuild (individual)")
         ind_post = validate_merged_dataset(
             ind_df,
             dataset="individual",
@@ -1024,24 +1138,22 @@ def run_rebuild(
             expected_row_count=sum(r.row_count for r in ind_reports),
         )
         logger.info("\n%s", ind_post.summary())
-        _assert_reports_passed(
+        reports.append(ind_post)
+        _fail_if_any_failed(
             [ind_post], context="rebuild (individual post-merge)"
         )
 
-        cross_report = validate_quarter_pair(
+        cross_report = validate_cross_table_by_quarter(
             hogar_keys,
             ind_df,
+            hogar_rows_per_quarter=dataset_summaries["hogar"].rows_per_quarter,
             source_name="rebuild-cross-table",
             max_orphan_ratio=cfg.max_orphan_ratio,
         )
-        if ind_df.height < hogar_total_rows:
-            cross_report.errors.append(
-                f"Individual table ({ind_df.height:,} rows) has fewer rows "
-                f"than hogar table ({hogar_total_rows:,} rows)."
-            )
         del hogar_keys
         logger.info("\n%s", cross_report.summary())
-        _assert_reports_passed([cross_report], context="rebuild (cross-table)")
+        reports.append(cross_report)
+        _fail_if_any_failed([cross_report], context="rebuild (cross-table)")
 
         dataset_summaries["individual"] = summarize_dataset(
             ind_df, dataset="individual"
@@ -1055,7 +1167,6 @@ def run_rebuild(
         save_dataframe_as_zip(ind_df, cfg.individual_zip, cfg.individual_csv)
         del ind_df
 
-        reports = [*hogar_reports, *ind_reports, hogar_post, ind_post, cross_report]
         release_tag = build_rebuild_release_tag(end_q, tag_override=tag_override)
         if not tag_override and not dry_run and not skip_upload:
             release_tag = resolve_available_release_tag(
@@ -1099,40 +1210,20 @@ def run_rebuild(
             len(fingerprints),
         )
 
-    summary_lines = [
-        f"## EPH Full Rebuild: `{start_q.code}` -> `{end_q.code}` ({len(quarters)} quarters)",
-        "",
-        f"- **Release tag**: `{release_tag}`",
-        f"- **Data quality checks**: PASSED ({len(reports)}/{len(reports)} check(s))",
-    ]
-    if release_url:
-        summary_lines.append(f"- **GitHub Release**: {release_url}")
-    elif dry_run:
-        summary_lines.append(
-            "- **Run mode**: `dry-run` (no release uploaded or state updated)"
+    write_github_step_summary(
+        format_rebuild_step_summary(
+            start_q,
+            end_q,
+            len(quarters),
+            reports=reports,
+            release_tag=release_tag,
+            assets=asset_infos,
+            release_url=release_url,
+            dry_run=dry_run,
+            draft=draft,
+            skip_upload=skip_upload,
         )
-    elif draft:
-        summary_lines.append("- **Run mode**: `draft` (state file not updated)")
-    elif skip_upload:
-        summary_lines.append(
-            "- **Run mode**: `skip-upload` (built local release assets only)"
-        )
-    summary_lines.extend(
-        [
-            "",
-            "### Release Assets",
-            "",
-            "| Asset | Size | SHA-256 |",
-            "| --- | ---: | --- |",
-        ]
     )
-    for item in sorted(asset_infos, key=lambda entry: str(entry["name"])):
-        size_mb = int(item["size_bytes"]) / (1024 * 1024)
-        sha_short = str(item["sha256"])[:12]
-        summary_lines.append(
-            f"| `{item['name']}` | {size_mb:.2f} MB | `{sha_short}...` |"
-        )
-    write_github_step_summary("\n".join(summary_lines))
 
     return end_q
 
@@ -1200,8 +1291,13 @@ def run_upload(
             Quarter.parse(code)
             for code in meta.get("newly_added_quarters", [])
         ]
+        revised_quarters = [
+            Quarter.parse(code)
+            for code in meta.get("revised_quarters", [])
+        ]
         notes = build_release_notes(
             new_quarters,
+            revised_quarters=revised_quarters,
             latest_quarter=latest_quarter,
             assets=assets_meta,
         )
